@@ -9,8 +9,6 @@ description = "Lossless file compression with language model token ranks and zst
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "accelerate>=1,<2",
-    "gguf==0.19.0",
     "torch>=2.10,<2.16",
     "transformers==5.7.0",
     "huggingface-hub>=1.5,<2",

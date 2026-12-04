@@ -1,6 +1,6 @@
 # ztok
 
-用语言模型预测的 token 排名和 zstd 无损压缩单个文件。二进制、已压缩格式和高熵文件跳过模型。目录先用 tar 归档。
+用 Qwen3.5-0.8B 和 zstd 无损压缩单个文件。默认启用即时 LoRA，二进制、已压缩格式和高熵文件跳过模型。目录先用 tar 归档。
 
 ## 安装和使用
 
@@ -12,7 +12,7 @@ uv run ztok compress notes.txt notes.ztok
 uv run ztok decompress notes.ztok restored.txt
 ```
 
-首次需要推理时，ztok 先找项目的 `models/` 目录和 Hugging Face 缓存，再按所选档次下载模型。第一档使用 [Tiny-LLM Q3_K_S GGUF](https://huggingface.co/mradermacher/Tiny-LLM-GGUF/blob/0572b4a71be82815d9d8c6f3901149db680fab79/Tiny-LLM.Q3_K_S.gguf)，约 11 MB。第二、三档使用 [固定版本的 Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B/tree/2fc06364715b967f1860aea9cf38778875588b17)，约 1.75 GB。可以用 `ZTOK_MODEL_DIR` 指向已有的所选模型目录，或用 `HF_HUB_OFFLINE=1` 离线运行。
+首次需要推理时，ztok 先找项目的 `models/` 目录和 Hugging Face 缓存，缺少权重时下载 [固定版本的 Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B/tree/2fc06364715b967f1860aea9cf38778875588b17)，约 1.75 GB。可以用 `ZTOK_MODEL_DIR` 指向已有的 Qwen 模型目录，或用 `HF_HUB_OFFLINE=1` 离线运行。
 
 ```sh
 tar -cf folder.tar folder/
@@ -25,20 +25,24 @@ tar -xf restored.tar
 
 ## 编码模式
 
-| 档次 | 模型 | 编码 |
+| 模式 | 内层 | 外层 |
 |---|---|---|
-| `-l 1` | Tiny-LLM | 即时训练 rank-1 LoRA，rANS 排名 |
-| `-l 2`（默认） | Qwen3.5-0.8B | 原版全词表排名 |
-| `-l 3` | Qwen3.5-0.8B | 即时训练 rank-2 LoRA，rANS 排名 |
+| `-l 0` | 原始字节 | 标准 zstd |
+| 默认（`-l 3`） | Qwen3.5-0.8B + 即时 rank-2 LoRA + rANS 排名 | zstd |
+
+第 0 档跳过格式检测、分词、模型下载和推理。建议输出为 `.zst`，可直接交给 `zstd -d`，或用 ztok 解压。原生 zstd 帧只保存文件内容。用其他后缀保存时，解压请指定 `-l 0`。显式指定也是流式解压方式，原始内容即使以 ztok 文件头开头也能按原样恢复。
+
+```sh
+uv run ztok compress input.txt input.txt.zst -l 0
+uv run ztok decompress input.txt.zst restored.txt -l 0
+```
 
 LoRA 冻结基础模型，从当前文件训练输出层的稀疏低秩增量。归档保存量化为 int8 的两个因子、缩放值和目标 token ID。解压读取这些参数，对同一个基础模型施加增量。
 
-模型流比直接 zstd 更大时，默认保留后者。加上 `--keep-model` 可以保留模型流，用于对照实验。
-
-第二档的 `--adaptive` 用前缀 token 建立候选集，候选外的 token 用 `ESC` 记录。预测较差的块会跳过后续模型计算。第二档的 `--extreme` 会比较普通排名、rANS 排名，以及带小型上下文适配器的 rANS 排名。
+如果模型归档没有省下空间，默认将原字节写入归档，再用 zstd 压缩。
 
 ```sh
-uv run ztok compress input.txt input.ztok --level 3
+uv run ztok compress input.txt input.ztok
 uv run ztok decompress input.ztok restored.txt
 sha256sum input.txt restored.txt
 cmp input.txt restored.txt
@@ -57,18 +61,14 @@ cmp "$source" "$out/ztok.restored"
 wc -c "$source" "$out/ztok.zst" "$out/ztok.ztok"
 ```
 
-### 三档实测矩阵
+### 实测对比
 
-输入是旧版 `571a716` 的 `tokz` 源码前 **8,090 B**。三档均在同一台 RTX 4060 Laptop GPU 机器上运行，保留模型流来比较模型差异。归档大小包含文件头、LoRA 参数和 zstd 外层。耗时包含进程启动和模型加载，训练档也含训练时间。纯 zstd 的耗时是同机重复 15 次的中位数，运行在 CPU 上。
+输入是旧版 `571a716` 的 `tokz` 源码前 **8,090 B**。Qwen + LoRA 在 RTX 4060 Laptop GPU 上运行。归档大小包含文件头、LoRA 参数和 zstd 外层，耗时包含进程启动、模型加载和训练。纯 zstd 的耗时是同机 CPU 上重复 15 次的中位数。两组解压结果均与原文件逐字节一致。
 
 | 档次 | 模型和方法 | 归档大小 | LoRA 压前大小 | 压缩耗时 | 解压耗时 |
 |---|---|---:|---:|---:|---:|
-| 对照 | 纯 `zstd -3` | 3,046 B | 0 B | 1.31 ms | 1.16 ms |
-| `-l 1` | Tiny-LLM + rank-1 LoRA | 3,880 B | 123 B | 35.50 s | 32.54 s |
-| `-l 2` | Qwen3.5-0.8B | **1,234 B** | 0 B | 59.07 s | 61.37 s |
+| 对照 | 纯 `zstd -3`，第 0 档使用相同算法 | 3,046 B | 0 B | 1.31 ms | 1.16 ms |
 | `-l 3` | Qwen3.5-0.8B + rank-2 LoRA | 1,524 B | 252 B | 58.85 s | 60.10 s |
-
-四组解压结果均与原文件逐字节一致。第二档在这个样本上体积最小。第三档的训练损失从 1.771 降到 1.707 nats/token，最终归档比第二档多 290 B。第一档是三种模型方案里用时最短的一档。
 
 ### 旧版 Qwen 对照
 
