@@ -48,6 +48,8 @@ LoRA 冻结基础模型，从当前文件训练输出层的稀疏低秩增量。
 
 文本成功完成 Qwen 编码后，ztok 保留 LoRA 和排名流，归档大小可能超过原文件。
 
+长文本共用一份 LoRA。编码每隔 128 个 token 试算接下来的 32 个 token，比较延续上下文和清空缓存后用最近 64 个 token 接续的排名码长。只有估计省下的位数超过记录切点的开销，才提前清空缓存。每块最多 512 个 token。解压读归档里的切点并恢复上下文，省去试算。已有的固定切块归档仍可解压。
+
 ```sh
 uv run ztok compress input.txt input.ztok
 uv run ztok decompress input.ztok restored.txt

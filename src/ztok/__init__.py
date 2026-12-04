@@ -35,6 +35,7 @@ MODEL = "Qwen/Qwen3.5-0.8B"
 REVISION = "2fc06364715b967f1860aea9cf38778875588b17"
 MODELS_DIR = Path(__file__).resolve().parents[2] / "models"
 LORA_MAGIC = b"ZTOK-LORA-1\n"
+ADAPTIVE_LORA_MAGIC = b"ZTOK-LORA-2\n"
 RAW_MAGIC = b"ZTOK-RAW-1\n"
 FILE_MAGIC = b"ZTOK-FILE-1\n"
 TAR_MAGIC = b"ZTOK-TAR-1\n"
@@ -116,7 +117,7 @@ class Display:
         self.recent_symbols = deque(maxlen=512)
         self.rank_buckets = [0] * 4
         self.encoding = True
-        self.rank_count = self.rank_bytes = self.lora_bytes = 0
+        self.rank_count = self.rank_bytes = self.lora_bytes = self.split_bytes = 0
         self.stack = ExitStack()
 
     def __enter__(self):
@@ -151,11 +152,12 @@ class Display:
         self.started = self.last_token = self.last_refresh = monotonic()
         self.log(f"{label}: 0/{total} tokens" if total else label)
 
-    def step(self, codec, logits, token, rank, *, encoding):
-        self.done += 1
+    def step(self, codec, logits, token, ranks, *, encoding):
         if self.dashboard:
-            self.recent_symbols.append((self.done, rank_symbol(rank)))
-            self.rank_buckets[bisect_right((1, 5, RANK_TAIL), rank)] += 1
+            for position, rank in enumerate(ranks, self.done + 1):
+                self.recent_symbols.append((position, rank_symbol(rank)))
+                self.rank_buckets[bisect_right((1, 5, RANK_TAIL), rank)] += 1
+        self.done += len(ranks)
         now = monotonic()
         self.last_token = now
         if now - self.last_refresh < (0.2 if self.dashboard else 1) and self.done < self.total:
@@ -163,7 +165,7 @@ class Display:
         self.last_refresh = now
         if self.dashboard:
             self.encoding = encoding
-            self.prediction = codec.preview(logits, token, rank)
+            self.prediction = codec.preview(logits, token, ranks[-1])
             actual, _, actual_rank, _, candidates = self.prediction
             if encoding:
                 symbol = str(actual_rank) if actual_rank < RANK_TAIL else f"ESC +{actual_rank - RANK_TAIL}"
@@ -175,16 +177,18 @@ class Display:
         else:
             self.log(f"{self.activity()}  {self.status()}")
 
-    def record_encoding(self, count, rank_bytes, lora_bytes):
+    def record_encoding(self, count, rank_bytes, lora_bytes, split_bytes):
         if self.dashboard:
             self.rank_count += count
             self.rank_bytes += rank_bytes
             self.lora_bytes += lora_bytes
+            self.split_bytes += split_bytes
             self.log(self.encoding_summary())
 
     def encoding_summary(self):
+        splits = f"  ·  Cut table: {self.split_bytes:,} B" if self.split_bytes else ""
         return (f"{self.rank_count:,} token ranks → {self.rank_bytes:,} B (rANS + tail)"
-                f"  ·  LoRA: {self.lora_bytes:,} B  ·  before zstd")
+                f"{splits}  ·  LoRA: {self.lora_bytes:,} B  ·  before zstd")
 
     def activity(self):
         return f"{self.label}  ·  {self.backend}" if self.backend else self.label
@@ -595,25 +599,110 @@ def train_lora(codec, prompt, tokens, display):
     return bytes(data)
 
 
-def lora_ranks(codec, prompt, display, adapter, tokens=None, reader=None, count=None):
+def estimate_rank_bits(ranks, counts):
+    # Both trials encode the same token count, so the common log2(total) cancels.
+    bits = 0
+    for rank in ranks:
+        bits -= log2(counts[rank_symbol(rank)])
+        if rank >= RANK_TAIL:
+            bits += 8 * max(1, ((rank - RANK_TAIL).bit_length() + 6) // 7)
+    return bits
+
+
+def probe_ranks(codec, adapter, pending, tokens):
+    ranks = []
+    for token in tokens:
+        logits = adapter.logits(codec.hidden(pending)[-1])
+        ranks.append(codec.rank(logits, token))
+        pending = [token]
+    return ranks, logits
+
+
+def adaptive_ranks(codec, prompt, display, adapter, tokens):
+    history = deque(prompt, maxlen=RESUME_CONTEXT)
+    ranks, split_table = [], bytearray()
+    counts = [1] * (RANK_TAIL + 1)
+    position = block_start = last_split = 0
+    codec.cache = None
+    pending = list(history)
+    stride = RESUME_CONTEXT * 2
+    lookahead = RESUME_CONTEXT // 2
+    while position < len(tokens):
+        block_position = position - block_start
+        if block_position == LORA_CONTEXT:
+            codec.cache = None
+            pending = list(history)
+            block_start = position
+            block_position = 0
+        trial = (block_position > 0 and block_position % stride == 0
+                 and block_position + lookahead <= LORA_CONTEXT
+                 and position + lookahead <= len(tokens))
+        segment = tokens[position:position + (lookahead if trial else 1)]
+        segment_ranks, logits = probe_ranks(codec, adapter, pending, segment)
+        if trial:
+            # The continuation already consumed the probe. Keep its cache if the fresh one loses.
+            continued_cache = codec.cache
+            codec.cache = None
+            reset_ranks, reset_logits = probe_ranks(codec, adapter, list(history), segment)
+            gain = estimate_rank_bits(segment_ranks, counts) - estimate_rank_bits(reset_ranks, counts)
+            boundary = bytearray()
+            append_rank(boundary, position - last_split)
+            overhead = len(boundary) + (0 if split_table else 1)
+            if gain > 8 * overhead:
+                segment_ranks, logits = reset_ranks, reset_logits
+                split_table.extend(boundary)
+                block_start = last_split = position
+                display.log(f"Reset at token {position + 1:,}: estimated savings {gain / 8:.1f} B"
+                            f" for {overhead} B of boundary data")
+            else:
+                codec.cache = continued_cache
+            del continued_cache
+        for rank in segment_ranks:
+            counts[rank_symbol(rank)] += 1
+        ranks.extend(segment_ranks)
+        history.extend(segment)
+        pending = [segment[-1]]
+        display.step(codec, logits, segment[-1], segment_ranks, encoding=True)
+        position += len(segment)
+    if split_table:
+        split_table.append(0)
+    return ranks, split_table
+
+
+def read_split_table(payload, count):
+    splits = []
+    position = offset = 0
+    while True:
+        delta, offset = read_rank(payload, offset, count + 1)
+        if delta == 0:
+            if not splits:
+                raise ValueError("empty adaptive split table")
+            return splits, payload[offset:]
+        position += delta
+        if position >= count:
+            raise ValueError("adaptive split is outside the token stream")
+        splits.append(position)
+
+
+def lora_ranks(codec, prompt, display, adapter, reader, count, splits):
     history = deque(prompt, maxlen=RESUME_CONTEXT)
     pending = list(history)
     result = []
-    encoding = reader is None
-    for position in range(len(tokens) if encoding else count):
-        if position % LORA_CONTEXT == 0:
+    next_split = iter(splits)
+    split = next(next_split, None)
+    block_start = 0
+    for position in range(count):
+        if position == 0 or position == split or position - block_start == LORA_CONTEXT:
             codec.cache = None
             pending = list(history)
+            block_start = position
+            if position == split:
+                split = next(next_split, None)
         logits = adapter.logits(codec.hidden(pending)[-1])
-        if encoding:
-            token = tokens[position]
-            rank = codec.rank(logits, token)
-            result.append(rank)
-        else:
-            rank = reader.read(codec.config.vocab_size)
-            token = codec.token_at_rank(logits, rank)
-            result.append(token)
-        display.step(codec, logits, token, rank, encoding=encoding)
+        rank = reader.read(codec.config.vocab_size)
+        token = codec.token_at_rank(logits, rank)
+        result.append(token)
+        display.step(codec, logits, token, (rank,), encoding=False)
         history.append(token)
         pending = [token]
     return result
@@ -654,7 +743,7 @@ def encode(source, prefix, display, label="Encoding", device="auto"):
     trained = train_lora(codec, prompt, tokens, display)
     display.log(f"Stored output LoRA: {len(trained)} B")
     display.start(label, len(tokens), codec.hardware)
-    ranks = lora_ranks(codec, prompt, display, read_lora(codec, trained), tokens=tokens)
+    ranks, split_table = adaptive_ranks(codec, prompt, display, read_lora(codec, trained), tokens)
     metadata = {
         "model": MODEL,
         "revision": REVISION,
@@ -668,10 +757,11 @@ def encode(source, prefix, display, label="Encoding", device="auto"):
     if codec.profile:
         metadata["device"] = codec.profile
     coded_ranks = entropy_ranks(ranks)
-    display.record_encoding(len(ranks), len(coded_ranks), len(trained))
-    payload = trained + coded_ranks
+    display.record_encoding(len(ranks), len(coded_ranks), len(trained), len(split_table))
+    magic = ADAPTIVE_LORA_MAGIC if split_table else LORA_MAGIC
+    payload = bytes(split_table) + trained + coded_ranks
     header = json.dumps(metadata, separators=(",", ":")).encode("ascii")
-    return LORA_MAGIC + header + b"\n" + payload, len(tokens), len(payload)
+    return magic + header + b"\n" + payload, len(tokens), len(payload)
 
 
 def decode(inner, display, label="Decoding"):
@@ -680,9 +770,13 @@ def decode(inner, display, label="Decoding"):
         if not separator or sha256(source).hexdigest().encode("ascii") != digest:
             raise ValueError("decoded text checksum mismatch")
         return source
-    if not inner.startswith(LORA_MAGIC):
+    if inner.startswith(ADAPTIVE_LORA_MAGIC):
+        magic = ADAPTIVE_LORA_MAGIC
+    elif inner.startswith(LORA_MAGIC):
+        magic = LORA_MAGIC
+    else:
         raise ValueError("expected a Qwen LoRA stream")
-    header, separator, payload = inner[len(LORA_MAGIC):].partition(b"\n")
+    header, separator, payload = inner[len(magic):].partition(b"\n")
     if not separator:
         raise ValueError("missing LoRA header")
     metadata = json.loads(header)
@@ -703,6 +797,11 @@ def decode(inner, display, label="Decoding"):
     profile = metadata.get("device")
     if profile is not None and (not isinstance(profile, dict) or profile.get("type") != "cuda"):
         raise ValueError("unsupported inference device in the archive")
+    splits = ()
+    if magic == ADAPTIVE_LORA_MAGIC:
+        splits, payload = read_split_table(payload, count)
+        if size > len(payload):
+            raise ValueError("truncated adaptive rank stream")
     codec = ranker(device_for("cuda" if profile else "cpu"))
     if profile != codec.profile:
         raise ValueError(f"decoding requires the encoder's device profile: {profile}")
@@ -710,7 +809,7 @@ def decode(inner, display, label="Decoding"):
     trained = read_lora(codec, payload[:size])
     reader = RankEntropyReader(payload[size:])
     prompt = (codec.tokens(prefix) or [codec.config.eos_token_id])[-RESUME_CONTEXT:]
-    tokens = lora_ranks(codec, prompt, display, trained, reader=reader, count=count)
+    tokens = lora_ranks(codec, prompt, display, trained, reader, count, splits)
     reader.check_end()
     source = (prefix + codec.text(tokens)).encode("utf-8")
     if sha256(source).hexdigest() != digest:
