@@ -46,9 +46,9 @@ uv run ztok c input.txt input.txt.zst
 uv run ztok d input.txt.zst restored.txt
 ```
 
-LoRA 冻结基础模型，先扫描全文件的 token 排名，优先训练排名靠后、编码开销高的 token，并抽样保留部分已排第 0 的样本。损失同时关注真实 token 与第 1 个对手、前 32 个对手及 ESC 边界的分差。训练默认最多 128 步，每 8 步和达到上限时用抽样 token 检查量化后的排名，优先选择第 0 名最多、且 ESC 不高于基础模型的检查点。连续多次检查都没有改善时会提前停止。
+ztok 在第一遍编码时缓存冻结模型的隐藏状态。每轮 LoRA 训练按当前排名挑选异常点和已排第 0 的样本，再复用缓存重算输出层排名。默认训练两轮，每轮最多 128 步。每 8 步和达到上限时检查量化后的排名；连续多次检查都没有改善时，本轮会提前停止。
 
-`--lora-steps N` 可以调整每个文本文件的训练步数上限，例如 `ztok c input.txt input.ztok --lora-steps 256`。归档保存量化为 int8 的两个因子、缩放值和目标 token ID。解压读取这些参数。
+`--lora-rounds N` 调整训练轮数，`--lora-steps N` 调整每轮的步数上限。例如 `ztok c input.txt input.ztok --lora-rounds 4 --lora-steps 64`。设 `--lora-rounds 0` 即可用基础模型编码。归档只保存最终采用的一份适配器。大文件的隐藏状态缓存会自动使用系统临时目录，并在编码结束后清理。
 
 文本成功完成 Qwen 编码后，ztok 保留 LoRA 和排名流，归档大小可能超过原文件。
 
