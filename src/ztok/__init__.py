@@ -55,6 +55,7 @@ RANS_TOTAL = 1 << RANS_SCALE
 RANS_BASE = 1 << 23
 MAX_BLOCK_TOKENS = 2048
 MAX_BLOCK_BATCH = 64
+RANK_TRANSFER_STEPS = 32
 COMPRESSED_SIGNATURES = (b"\x1f\x8b", b"PK\x03\x04", b"PK\x05\x06", b"\x28\xb5\x2f\xfd",
                          b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"\xfd7zXZ\x00", b"7z\xbc\xaf\x27\x1c", b"BZh")
 
@@ -384,8 +385,10 @@ class ModelRanker:
 
     def hidden_batch(self, batch):
         with self.torch.inference_mode():
+            if not self.torch.is_tensor(batch):
+                batch = self.torch.tensor(batch, dtype=self.torch.long, device=self.device)
             output = self.model.model(
-                input_ids=self.torch.tensor(batch, dtype=self.torch.long, device=self.device),
+                input_ids=batch,
                 past_key_values=self.cache, use_cache=True,
             )
             self.cache = output.past_key_values
@@ -699,13 +702,28 @@ def block_vocabulary_stream(codec, prompt, count, lanes, block_size, vocabularie
             codec.cache = None
             pending = [prompt] * len(starts)
             head = RestrictedHead(codec, vocabs)
-            columns = [{token: i for i, token in enumerate(vocab)} for vocab in vocabs] if encoding else None
+            lane_lengths = [min(block_size, count - start) for start in starts]
+            active_lanes = [len(starts) - (offset >= lane_lengths[-1]) for offset in range(longest)]
+            if encoding:
+                columns = [{token: i for i, token in enumerate(vocab)} for vocab in vocabs]
+                blocks = [tokens[start:start + length] for start, length in zip(starts, lane_lengths)]
+                ids = torch.tensor([block + [prompt[-1]] * (longest - len(block)) for block in blocks],
+                                   device=codec.device).T.contiguous()
+                targets = torch.tensor([[columns[lane][token] for token in block] + [0] * (longest - len(block))
+                                        for lane, block in enumerate(blocks)], device=codec.device).T.contiguous()
+                rank_rows = torch.zeros((2, longest, len(starts)), dtype=torch.long, device=codec.device)
+            else:
+                ids = torch.full((longest, len(starts)), prompt[-1], dtype=torch.long, device=codec.device)
+                encoded_rows = [[reader.read(len(vocabs[i])) for i in range(active)] for active in active_lanes]
+                if any(rank >= len(vocab) for row in encoded_rows for rank, vocab in zip(row, vocabs)):
+                    raise ValueError("rank outside block vocabulary")
+                indexes = torch.tensor([row + [0] * (len(starts) - len(row)) for row in encoded_rows],
+                                       device=codec.device)
             seen = torch.zeros_like(head.ids, dtype=torch.int32)
-            lengths = torch.tensor([min(block_size, count - start) for start in starts], device=codec.device)
-            for offset in range(longest):
+            lengths = torch.tensor(lane_lengths, device=codec.device)
+            batch_progress = 0
+            for offset, active in enumerate(active_lanes):
                 hidden = codec.hidden_batch(pending)[:, -1].contiguous()
-                active = len(starts) - (starts[-1] + offset >= count)
-                positions = [start + offset for start in starts[:active]]
                 scores = head.scores(hidden)[:active]
                 observed = seen[:active]
                 unseen = (observed == 0) & ~head.mask[:active]
@@ -713,32 +731,39 @@ def block_vocabulary_stream(codec, prompt, count, lanes, block_size, vocabularie
                 scores.masked_fill_(must_use_new[:, None] & ~unseen, -float("inf"))
                 adjusted = scores + observed.log1p() if encoding or frequency_prior else scores
                 if encoding:
-                    next_tokens = [tokens[position] for position in positions]
-                    target = torch.tensor([columns[i][token] for i, token in enumerate(next_tokens)],
-                                          device=codec.device)[:, None]
-                    rank_tensors = (candidate_ranks(scores, head.columns, target),
-                                    candidate_ranks(adjusted, head.columns, target))
-                    ranks, frequency_ranks = torch.stack(rank_tensors).tolist()
-                    result.extend(ranks)
-                    frequency_result.extend(frequency_ranks)
+                    target = targets[offset, :active, None]
+                    rank_rows[0, offset, :active] = candidate_ranks(scores, head.columns, target)
+                    rank_rows[1, offset, :active] = candidate_ranks(adjusted, head.columns, target)
                 else:
-                    ranks = [reader.read(len(vocabs[index])) for index in range(active)]
-                    if any(rank >= len(vocabs[index]) for index, rank in enumerate(ranks)):
-                        raise ValueError("rank outside block vocabulary")
-                    index = torch.tensor(ranks, dtype=torch.long, device=codec.device)[:, None]
                     order = adjusted.argsort(dim=1, descending=True, stable=True)
-                    target = order.gather(1, index)
-                    next_tokens = head.ids[:active].gather(1, target).flatten().tolist()
-                    for position, token in zip(positions, next_tokens):
-                        result[position] = token
-                vocab = vocabs[active - 1]
+                    target = order.gather(1, indexes[offset, :active, None])
+                    ids[offset, :active] = head.ids[:active].gather(1, target).flatten()
                 observed.scatter_add_(1, target, torch.ones_like(target, dtype=observed.dtype))
-                preview = scores if encoding else adjusted
-                display.step(codec, preview[-1, :len(vocab)], next_tokens[-1], ranks,
-                             encoding=encoding, vocabulary=vocab)
-                pending = [[token] for token in next_tokens]
-                if active < len(starts):
-                    pending.append([prompt[-1]])
+                pending = ids[offset, :, None]
+                end = offset + 1
+                if end % RANK_TRANSFER_STEPS and end != longest:
+                    continue
+                chunk_lanes = active_lanes[batch_progress:end]
+                if encoding:
+                    plain, frequency = rank_rows[:, batch_progress:end].tolist()
+                    ranks = [rank for row, width in zip(plain, chunk_lanes) for rank in row[:width]]
+                    result.extend(ranks)
+                    frequency_result.extend(rank for row, width in zip(frequency, chunk_lanes)
+                                            for rank in row[:width])
+                else:
+                    ranks = [rank for row in encoded_rows[batch_progress:end] for rank in row]
+                if display.dashboard:
+                    vocab = vocabs[active - 1]
+                    preview = scores if encoding else adjusted
+                    token = tokens[starts[active - 1] + offset] if encoding else ids[offset, active - 1].item()
+                    display.step(codec, preview[-1, :len(vocab)], token, ranks,
+                                 encoding=encoding, vocabulary=vocab)
+                else:
+                    display.advance(len(ranks))
+                batch_progress = end
+            if not encoding:
+                for start, length, block in zip(starts, lane_lengths, ids.T.tolist()):
+                    result[start:start + length] = block[:length]
     codec.cache = None
     return (result, frequency_result) if encoding else result
 

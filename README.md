@@ -66,7 +66,7 @@ cmp input.txt restored.txt
 
 ## 实测
 
-在 RTX 4060 Laptop GPU 上压缩 `4e72541` 的 `README.md`。SmolLM2 选了 2,048 token 的块长和批次 3，压缩和解压各约 27 秒，恢复后的 SHA-256 一致。
+在 RTX 4060 Laptop GPU 上压缩 `4e72541` 的 `README.md`。SmolLM2 选了 2,048 token 的块长和批次 3。ztok 每 32 步批量取回排名，解码时也在 GPU 上保留 token，直接用于下一步推理。压缩约 25 秒，解压约 24 秒，均比优化前的约 27 秒短，恢复后的 SHA-256 一致。
 
 | 模式 | 大小 | 占原文件 |
 |---|---:|---:|
