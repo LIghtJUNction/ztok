@@ -1,23 +1,35 @@
 #!/usr/bin/env python3
-"""Lossless UTF-8 compression using Qwen token ranks and an optional zstd frame."""
+"""Compress files and directories using Qwen token ranks and zstd."""
 
 import argparse
+from functools import lru_cache
 from hashlib import sha256
 from importlib.metadata import version
+from io import BytesIO
 import json
+import os
 from pathlib import Path
+import posixpath
 import sys
+import tarfile
+from tempfile import TemporaryDirectory
 
 
 MODEL = "Qwen/Qwen3.5-0.8B"
 REVISION = "2fc06364715b967f1860aea9cf38778875588b17"
 MODEL_DIR = Path(__file__).resolve().parent / "models" / "Qwen3.5-0.8B"
 MAGIC = b"QWEN-RANK-1\n"
+ARCHIVE_MAGIC = b"TOKZ-ARCHIVE-1\n"
+RANKED = "TOKZ.rank"
 CPU_THREADS = 4
 
 
 def runtime_versions():
     return {name: version(name) for name in ("torch", "transformers", "tokenizers")}
+
+
+class UnrankableText(ValueError):
+    pass
 
 
 class QwenRanker:
@@ -50,7 +62,7 @@ class QwenRanker:
         self.cache = None
         prompt = self.tokens(prefix) or [self.config.eos_token_id]
         if len(prompt) + max(0, count - 1) > self.config.max_position_embeddings:
-            raise ValueError("prefix and suffix exceed the model's context length")
+            raise UnrankableText("prefix and suffix exceed the model's context length")
         return prompt
 
     def order(self, tokens):
@@ -88,15 +100,20 @@ def read_rank(stream, offset, vocab_size):
     raise ValueError("invalid token rank")
 
 
+@lru_cache(maxsize=1)
+def ranker():
+    return QwenRanker()
+
+
 def encode(source, prefix):
     text = source.decode("utf-8")
     if not text.startswith(prefix):
         raise ValueError("the input must start with the specified prefix")
-    codec = QwenRanker()
+    codec = ranker()
     suffix = text[len(prefix):]
     tokens = codec.tokens(suffix)
     if codec.text(tokens) != suffix:
-        raise ValueError("the tokenizer cannot round-trip this input exactly")
+        raise UnrankableText("the tokenizer cannot round-trip this input exactly")
 
     next_input = codec.start(prefix, len(tokens))
     ranks = bytearray()
@@ -139,7 +156,7 @@ def decode(inner):
     if metadata.get("runtime") != runtime_versions():
         raise ValueError(f"decoding requires the encoder's runtime versions: {metadata.get('runtime')}")
 
-    codec = QwenRanker()
+    codec = ranker()
     next_input = codec.start(prefix, count)
     tokens = []
     offset = 0
@@ -156,52 +173,203 @@ def decode(inner):
     return source
 
 
+def check_link(entry, root):
+    if entry.issym():
+        target = posixpath.join(posixpath.dirname(entry.name), entry.linkname)
+    elif entry.islnk():
+        target = entry.linkname
+    else:
+        return
+    if posixpath.normpath(target).split("/", 1)[0] != root:
+        raise ValueError(f"link points outside the archived directory: {entry.name}")
+
+
+def add_entry(archive, source, name, prefix=""):
+    entry = archive.gettarinfo(str(source), name)
+    if entry is None or not (entry.isfile() or entry.isdir() or entry.issym() or entry.islnk()):
+        raise ValueError(f"unsupported file type: {source}")
+    check_link(entry, name.split("/", 1)[0])
+    if entry.isfile():
+        data = source.read_bytes()
+        if data or prefix:
+            try:
+                data, _, _ = encode(data, prefix)
+                entry.pax_headers[RANKED] = "1"
+            except (UnicodeDecodeError, UnrankableText):
+                if prefix:
+                    raise
+        entry.size = len(data)
+        archive.addfile(entry, BytesIO(data))
+    else:
+        archive.addfile(entry)
+    if entry.isdir():
+        for child in sorted(source.iterdir()):
+            add_entry(archive, child, f"{name}/{child.name}")
+
+
+def pack(source, prefix):
+    if source.is_symlink() or not (source.is_file() or source.is_dir()):
+        raise ValueError(f"input must be a regular file or directory: {source}")
+    if prefix and source.is_dir():
+        raise ValueError("--prefix requires a single UTF-8 file")
+    # Preserve the user-visible root name, including when the argument is '.'.
+    name = source.resolve().name if source.name in ("", "..") else source.name
+    if not name:
+        raise ValueError("input directory needs a name")
+    buffer = BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as archive:
+        add_entry(archive, source, name, prefix)
+    return ARCHIVE_MAGIC + buffer.getvalue()
+
+
+def check_destination(path):
+    if os.path.lexists(path):
+        raise FileExistsError(f"output already exists: {path}")
+
+
+def write_file(path, content):
+    with path.open("xb") as output:
+        try:
+            output.write(content)
+            output.flush()
+        except OSError:
+            path.unlink()
+            raise
+
+
+def unpack(inner, output, directory):
+    restored = BytesIO()
+    root = None
+    members = {}
+    with (
+        tarfile.open(fileobj=BytesIO(inner[len(ARCHIVE_MAGIC):]), mode="r:") as archive,
+        tarfile.open(fileobj=restored, mode="w", format=tarfile.PAX_FORMAT) as decoded,
+    ):
+        for entry in archive:
+            parts = entry.name.split("/")
+            if any(part in ("", ".", "..") for part in parts) or entry.name in members:
+                raise ValueError(f"invalid archive path: {entry.name}")
+            if root is None:
+                if len(parts) != 1 or not (entry.isdir() or entry.isfile()):
+                    raise ValueError("archive needs a file or directory root")
+                root = entry.name
+                destination = output or (directory / root)
+                check_destination(destination)
+            if parts[0] != root or (len(parts) > 1 and members.get("/".join(parts[:-1])) != "dir"):
+                raise ValueError(f"unexpected archive path: {entry.name}")
+            if not (entry.isfile() or entry.isdir() or entry.issym() or entry.islnk()):
+                raise ValueError(f"unsupported archive entry: {entry.name}")
+            check_link(entry, root)
+            if entry.islnk() and members.get(entry.linkname) != "file":
+                raise ValueError(f"invalid hard link: {entry.name}")
+            members[entry.name] = "dir" if entry.isdir() else "file" if entry.isfile() else "link"
+            payload = archive.extractfile(entry) if entry.isfile() else None
+            if RANKED in entry.pax_headers:
+                if payload is None or entry.pax_headers[RANKED] != "1":
+                    raise ValueError(f"invalid rank encoding: {entry.name}")
+                text = decode(payload.read())
+                entry.size = len(text)
+                entry.pax_headers.pop(RANKED)
+                entry.pax_headers.pop("size", None)
+                payload = BytesIO(text)
+            decoded.addfile(entry, payload)
+    if root is None:
+        raise ValueError("empty tokz archive")
+
+    if directory is not None:
+        directory.mkdir(parents=True, exist_ok=True)
+    restored.seek(0)
+    with TemporaryDirectory(dir=destination.parent) as scratch:
+        with tarfile.open(fileobj=restored, mode="r:", errorlevel=2) as decoded:
+            decoded.extractall(scratch, filter="data")
+        extracted = Path(scratch) / root
+        extracted_root = extracted.resolve()
+        for name, kind in members.items():
+            link = Path(scratch) / name
+            if kind == "link" and link.is_symlink() and not link.resolve().is_relative_to(extracted_root):
+                raise ValueError(f"link points outside the archived directory: {name}")
+        if extracted.is_dir():
+            destination.mkdir()
+            try:
+                extracted.rename(destination)
+            except OSError:
+                destination.rmdir()
+                raise
+        else:
+            os.link(extracted, destination)
+    return destination
+
+
+def unzip_frame(data):
+    import zstandard
+
+    try:
+        frame = zstandard.ZstdDecompressor().decompressobj()
+        inner = frame.decompress(data)
+    except zstandard.ZstdError as exc:
+        raise ValueError(f"invalid zstd frame: {exc}") from exc
+    if not frame.eof or frame.unused_data:
+        raise ValueError("expected one complete zstd frame")
+    return inner
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="mode", required=True)
-    for mode, help_text in (
-        ("encode", "UTF-8 text to Qwen rank stream"),
-        ("decode", "Qwen rank stream to UTF-8 text"),
-        ("compress", "UTF-8 text to zstd-wrapped Qwen rank stream"),
-        ("decompress", "zstd-wrapped Qwen rank stream to UTF-8 text"),
+    for mode, aliases, help_text in (
+        ("encode", [], "write a raw Qwen rank stream from UTF-8 text"),
+        ("decode", [], "restore UTF-8 text from a raw Qwen rank stream"),
+        ("compress", ["c"], "compress a file or directory to the specified output"),
+        ("decompress", ["d"], "restore an archive using its original name"),
     ):
-        command = commands.add_parser(mode, help=help_text)
+        command = commands.add_parser(mode, aliases=aliases, help=help_text)
+        command.set_defaults(mode=mode)
         command.add_argument("input", type=Path)
-        command.add_argument("output", type=Path)
+        if mode == "decompress":
+            command.add_argument("output", type=Path, nargs="?", help="override the restored path")
+            command.add_argument("-d", "--dir", type=Path, help="restore inside this directory")
+        else:
+            command.add_argument("output", type=Path)
         if mode in ("encode", "compress"):
             command.add_argument("--prefix", default="", help="exact opening text to seed the model")
 
     args = parser.parse_args()
     try:
-        if args.output.exists():
-            raise FileExistsError(f"output already exists: {args.output}")
-        data = args.input.read_bytes()
-        if args.mode in ("compress", "decompress"):
+        if args.output is not None:
+            if args.mode == "decompress" and args.dir is not None:
+                raise ValueError("choose an output path or --dir")
+            check_destination(args.output)
+        if args.mode == "compress":
             import zstandard
 
-        if args.mode in ("encode", "compress"):
-            inner, count, rank_bytes = encode(data, args.prefix)
-            result = inner
-            if args.mode == "compress":
-                result = zstandard.ZstdCompressor(level=3, write_checksum=True).compress(inner)
-            print(f"input={len(data)} B, tokens={count}, ranks={rank_bytes} B, inner={len(inner)} B",
-                  file=sys.stderr)
+            inner = pack(args.input, args.prefix)
+            result = zstandard.ZstdCompressor(level=3, write_checksum=True).compress(inner)
+            write_file(args.output, result)
+            print(f"{args.output} ({len(result)} B)")
+        elif args.mode == "decompress":
+            inner = unzip_frame(args.input.read_bytes())
+            directory = args.dir or Path.cwd()
+            if inner.startswith(ARCHIVE_MAGIC):
+                destination = unpack(inner, args.output, directory if args.output is None else None)
+            else:
+                name = args.input.name.removesuffix(".zst").removesuffix(".qrank")
+                destination = args.output or (directory / name)
+                check_destination(destination)
+                result = decode(inner)
+                if args.dir is not None:
+                    directory.mkdir(parents=True, exist_ok=True)
+                write_file(destination, result)
+            print(destination)
         else:
-            inner = data
-            if args.mode == "decompress":
-                try:
-                    frame = zstandard.ZstdDecompressor().decompressobj()
-                    inner = frame.decompress(data)
-                except zstandard.ZstdError as exc:
-                    raise ValueError(f"invalid zstd frame: {exc}") from exc
-                if not frame.eof or frame.unused_data:
-                    raise ValueError("expected one complete zstd frame")
-            result = decode(inner)
-
-        with args.output.open("xb") as output:
-            output.write(result)
-        print(f"output={len(result)} B", file=sys.stderr)
-    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            data = args.input.read_bytes()
+            if args.mode == "encode":
+                result, count, rank_bytes = encode(data, args.prefix)
+                print(f"input={len(data)} B, tokens={count}, ranks={rank_bytes} B", file=sys.stderr)
+            else:
+                result = decode(data)
+            write_file(args.output, result)
+            print(f"output={len(result)} B", file=sys.stderr)
+    except (ImportError, OSError, RuntimeError, ValueError, tarfile.TarError) as exc:
         parser.exit(1, f"error: {exc}\n")
 
 
