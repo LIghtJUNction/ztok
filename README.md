@@ -44,11 +44,11 @@ uv run ztok compress input.txt input.txt.zst -l 0
 uv run ztok decompress input.txt.zst restored.txt -l 0
 ```
 
-LoRA 冻结基础模型，从当前文件训练输出层的稀疏低秩增量。归档保存量化为 int8 的两个因子、缩放值和目标 token ID。解压读取这些参数，对同一个基础模型施加增量。
+LoRA 冻结基础模型，先扫描全文件的 token 排名，优先训练排名靠后、编码开销高的 token，并抽样保留部分已排第 0 的样本。训练目标是让真实 token 得分超过最强候选。归档保存量化为 int8 的两个因子、缩放值和目标 token ID。解压读取这些参数，对同一个基础模型施加增量。
 
 文本成功完成 Qwen 编码后，ztok 保留 LoRA 和排名流，归档大小可能超过原文件。
 
-长文本共用一份 LoRA。编码每隔 128 个 token 试算接下来的 32 个 token，比较延续上下文和清空缓存后用最近 64 个 token 接续的排名码长。只有估计省下的位数超过记录切点的开销，才提前清空缓存。每块最多 512 个 token。解压读归档里的切点并恢复上下文，省去试算。已有的固定切块归档仍可解压。
+长文本按 512 个 token 固定分块。每块从同一前缀开始，整份文件共用一份 LoRA。CUDA 每批最多并行处理 8 个独立块，压缩和解压使用同样的批次形状和块内顺序。日志会报告基础模型和最终编码的第 0 名占比及 ESC 数量。旧版固定切块和动态切块归档仍可解压。
 
 ```sh
 uv run ztok compress input.txt input.ztok

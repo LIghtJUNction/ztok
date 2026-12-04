@@ -8,11 +8,13 @@ from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdo
 from datetime import timedelta
 from functools import lru_cache
 from hashlib import sha256
+from heapq import heappush, heapreplace
 from importlib.metadata import version
 import json
 from math import isfinite, log2
 import os
 from pathlib import Path
+from random import Random
 from shlex import join
 import stat
 from struct import pack, unpack_from
@@ -36,6 +38,7 @@ REVISION = "2fc06364715b967f1860aea9cf38778875588b17"
 MODELS_DIR = Path(__file__).resolve().parents[2] / "models"
 LORA_MAGIC = b"ZTOK-LORA-1\n"
 ADAPTIVE_LORA_MAGIC = b"ZTOK-LORA-2\n"
+BATCH_LORA_MAGIC = b"ZTOK-LORA-3\n"
 RAW_MAGIC = b"ZTOK-RAW-1\n"
 FILE_MAGIC = b"ZTOK-FILE-1\n"
 TAR_MAGIC = b"ZTOK-TAR-1\n"
@@ -50,6 +53,9 @@ LORA_FEATURES = 32
 LORA_RANK = 2
 LORA_MAX_ROWS = 48
 LORA_CONTEXT = 512
+CUDA_BLOCK_BATCH = 8
+LORA_HARD_SAMPLES = 768
+LORA_ANCHOR_SAMPLES = 256
 COMPRESSED_SIGNATURES = (b"\x1f\x8b", b"PK\x03\x04", b"PK\x05\x06", b"\x28\xb5\x2f\xfd",
                          b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"\xfd7zXZ\x00", b"7z\xbc\xaf\x27\x1c", b"BZh")
 
@@ -117,7 +123,8 @@ class Display:
         self.recent_symbols = deque(maxlen=512)
         self.rank_buckets = [0] * 4
         self.encoding = True
-        self.rank_count = self.rank_bytes = self.lora_bytes = self.split_bytes = 0
+        self.rank_count = self.rank_bytes = self.lora_bytes = 0
+        self.rank_hits = self.rank_escapes = 0
         self.stack = ExitStack()
 
     def __enter__(self):
@@ -157,12 +164,8 @@ class Display:
             for position, rank in enumerate(ranks, self.done + 1):
                 self.recent_symbols.append((position, rank_symbol(rank)))
                 self.rank_buckets[bisect_right((1, 5, RANK_TAIL), rank)] += 1
-        self.done += len(ranks)
-        now = monotonic()
-        self.last_token = now
-        if now - self.last_refresh < (0.2 if self.dashboard else 1) and self.done < self.total:
+        if not self.advance(len(ranks)):
             return
-        self.last_refresh = now
         if self.dashboard:
             self.encoding = encoding
             self.prediction = codec.preview(logits, token, ranks[-1])
@@ -174,21 +177,31 @@ class Display:
                 prediction = f"Read rank #{actual_rank}  →  {actual}"
             self.logs.append(f"{strftime('%H:%M:%S')}  {self.done:>6}  {prediction}")
             self.refresh()
-        else:
-            self.log(f"{self.activity()}  {self.status()}")
 
-    def record_encoding(self, count, rank_bytes, lora_bytes, split_bytes):
+    def advance(self, count):
+        self.done += count
+        now = monotonic()
+        self.last_token = now
+        if now - self.last_refresh < (0.2 if self.dashboard else 1) and self.done < self.total:
+            return False
+        self.last_refresh = now
+        if not self.dashboard:
+            self.log(f"{self.activity()}  {self.status()}")
+        return True
+
+    def record_encoding(self, count, rank_bytes, lora_bytes, hits, escapes):
         if self.dashboard:
             self.rank_count += count
             self.rank_bytes += rank_bytes
             self.lora_bytes += lora_bytes
-            self.split_bytes += split_bytes
+            self.rank_hits += hits
+            self.rank_escapes += escapes
             self.log(self.encoding_summary())
 
     def encoding_summary(self):
-        splits = f"  ·  Cut table: {self.split_bytes:,} B" if self.split_bytes else ""
         return (f"{self.rank_count:,} token ranks → {self.rank_bytes:,} B (rANS + tail)"
-                f"{splits}  ·  LoRA: {self.lora_bytes:,} B  ·  before zstd")
+                f"  ·  LoRA: {self.lora_bytes:,} B  ·  before zstd"
+                f"  ·  #0: {self.rank_hits:,}  ·  ESC: {self.rank_escapes:,}")
 
     def activity(self):
         return f"{self.label}  ·  {self.backend}" if self.backend else self.label
@@ -360,13 +373,16 @@ class ModelRanker:
         )
 
     def hidden(self, tokens):
+        return self.hidden_batch([tokens])[0]
+
+    def hidden_batch(self, batch):
         with self.torch.inference_mode():
             output = self.model.model(
-                input_ids=self.torch.tensor([tokens], dtype=self.torch.long, device=self.device),
+                input_ids=self.torch.tensor(batch, dtype=self.torch.long, device=self.device),
                 past_key_values=self.cache, use_cache=True,
             )
             self.cache = output.past_key_values
-            return output.last_hidden_state[0]
+            return output.last_hidden_state
 
     def rank(self, logits, token):
         score = logits[token]
@@ -374,6 +390,13 @@ class ModelRanker:
         above = (logits > score).count_nonzero()
         tied_before = (logits[:token] == score).count_nonzero()
         return (above + tied_before).item()
+
+    def batch_ranks(self, logits, tokens):
+        ids = self.torch.tensor(tokens, dtype=self.torch.long, device=self.device)[:, None]
+        targets = logits.gather(1, ids)
+        vocab = self.torch.arange(logits.size(1), device=self.device)
+        better = (logits > targets) | ((logits == targets) & (vocab < ids))
+        return better.count_nonzero(dim=1).tolist()
 
     def token_at_rank(self, logits, rank):
         if rank == 0:
@@ -519,6 +542,12 @@ class OutputLoRA:
             scores[self.ids] = scores[self.ids] + adjustment
             return scores
 
+    def batch_logits(self, hidden):
+        with self.codec.torch.inference_mode():
+            scores = self.codec.model.lm_head(hidden)
+            scores[:, self.ids] += (lora_features(hidden) @ self.a.T) @ self.b.T
+            return scores
+
 
 def read_lora(codec, data):
     torch = codec.torch
@@ -544,49 +573,103 @@ def read_lora(codec, data):
                       b.to(codec.device, torch.float32) * b_scale)
 
 
-def train_lora(codec, prompt, tokens, display):
+def block_batches(count, lanes):
+    for start in range(0, count, LORA_CONTEXT * lanes):
+        yield range(start, min(count, start + LORA_CONTEXT * lanes), LORA_CONTEXT)
+
+
+def rank_cost(rank):
+    tail = 8 * max(1, ((rank - RANK_TAIL).bit_length() + 6) // 7) if rank >= RANK_TAIL else 0
+    return log2(rank + 1) + tail
+
+
+def scan_training_rows(codec, prompt, tokens, lanes, display):
     torch = codec.torch
-    rank, maximum = LORA_RANK, LORA_MAX_ROWS
-    ids = sorted(token for token, _ in Counter(tokens).most_common(maximum))
-    selected = torch.tensor(ids, device=codec.device)
-    features, bases, outside, originals = [], [], [], []
-    training_tokens = []
-    windows = (len(tokens) + LORA_CONTEXT - 1) // LORA_CONTEXT
-    limit = min(windows, 4)
-    display.start(f"Training rank-{rank} output LoRA")
-    for sample in range(limit):
-        start = sample * (windows - 1) // max(1, limit - 1) * LORA_CONTEXT
-        block = tokens[start:start + LORA_CONTEXT]
-        training_tokens.extend(block)
+    hard, anchors = [], []
+    costs = Counter()
+    rng = Random(0)
+    hits = escapes = 0
+    display.start("Scanning token ranks for LoRA", len(tokens), codec.hardware)
+    for starts in block_batches(len(tokens), lanes):
+        blocks = [tokens[start:start + LORA_CONTEXT] for start in starts]
+        length = len(blocks[0])
         codec.cache = None
-        recent = tokens[max(0, start - RESUME_CONTEXT):start]
-        context = (prompt + recent)[-RESUME_CONTEXT:] if start < RESUME_CONTEXT else recent
-        hidden = codec.hidden(context + block[:-1])[len(context) - 1:]
-        lookup = torch.tensor(block, device=codec.device)
-        with torch.no_grad():
-            features.append(lora_features(hidden))
+        sequences = [prompt + (block + [prompt[-1]] * (length - len(block)))[:-1] for block in blocks]
+        hidden = codec.hidden_batch(sequences)[:, len(prompt) - 1:]
+        for start, block, states in zip(starts, blocks, hidden):
             for left in range(0, len(block), 64):
-                scores = codec.model.lm_head(hidden[left:left + 64])
-                originals.append(scores.gather(1, lookup[left:left + 64, None]).flatten())
-                bases.append(scores[:, selected])
-                scores[:, selected] = -torch.inf
-                outside.append(scores.logsumexp(dim=1))
-    x, base, rest, targets = map(torch.cat, (features, bases, outside, originals))
-    positions = {token: index for index, token in enumerate(ids)}
-    columns = torch.tensor([positions.get(token, 0) for token in training_tokens], device=codec.device)[:, None]
-    hit = torch.tensor([token in positions for token in training_tokens], device=codec.device)
+                targets = block[left:left + 64]
+                inputs = states[left:left + len(targets)]
+                with torch.no_grad():
+                    ranks = codec.batch_ranks(codec.model.lm_head(inputs), targets)
+                for offset, (rank, token) in enumerate(zip(ranks, targets)):
+                    position = start + left + offset
+                    if rank:
+                        cost = rank_cost(rank)
+                        costs[token] += cost
+                        priority = (cost, position)
+                        if len(hard) < LORA_HARD_SAMPLES:
+                            heappush(hard, (*priority, token, inputs[offset].clone()))
+                        elif priority > hard[0][:2]:
+                            heapreplace(hard, (*priority, token, inputs[offset].clone()))
+                        escapes += rank >= RANK_TAIL
+                    else:
+                        hits += 1
+                        slot = rng.randrange(hits)
+                        if len(anchors) < LORA_ANCHOR_SAMPLES:
+                            anchors.append((0, position, token, inputs[offset].clone()))
+                        elif slot < LORA_ANCHOR_SAMPLES:
+                            anchors[slot] = (0, position, token, inputs[offset].clone())
+                display.advance(len(targets))
+    codec.cache = None
+    display.log(f"Base model scan: {hits:,}/{len(tokens):,} rank #0, {escapes:,} ESC")
+    return hard, anchors, costs
+
+
+def train_lora(codec, prompt, tokens, display, lanes):
+    torch = codec.torch
+    hard, anchors, costs = scan_training_rows(codec, prompt, tokens, lanes, display)
+    present = {row[2] for row in hard}
+    priority_ids = [token for token, _ in costs.most_common() if token in present]
+    ids = sorted(priority_ids[:LORA_MAX_ROWS]) or [tokens[0]]
+    rank = LORA_RANK
     a = (0.05 * torch.eye(LORA_FEATURES, device=codec.device)[:rank]).requires_grad_()
     b = torch.zeros((len(ids), rank), device=codec.device, requires_grad=True)
-    optimizer = torch.optim.AdamW([a, b], lr=0.035)
-    original_loss = (torch.logaddexp(base.logsumexp(dim=1), rest) - targets).mean().item()
-    for _ in range(24):
-        optimizer.zero_grad()
-        delta = (x @ a.T) @ b.T
-        normalizer = torch.logaddexp((base + delta).logsumexp(dim=1), rest)
-        loss = (normalizer - targets - delta.gather(1, columns).flatten() * hit).mean()
-        loss.backward()
-        optimizer.step()
-    display.log(f"LoRA training loss {original_loss:.3f} → {loss.item():.3f} nats/token")
+    if hard:
+        columns = {token: index for index, token in enumerate(ids)}
+        selected = torch.tensor(ids, device=codec.device)
+        samples = sorted((row for row in hard if row[2] in columns), key=lambda row: row[1]) + anchors
+        display.start(f"Training rank-{rank} LoRA on {len(samples):,} selected tokens")
+        features, bases, outside, originals = [], [], [], []
+        with torch.no_grad():
+            for left in range(0, len(samples), 64):
+                batch = samples[left:left + 64]
+                hidden = torch.stack([row[3] for row in batch])
+                lookup = torch.tensor([row[2] for row in batch], device=codec.device)[:, None]
+                scores = codec.model.lm_head(hidden)
+                features.append(lora_features(hidden))
+                originals.append(scores.gather(1, lookup).flatten())
+                bases.append(scores[:, selected])
+                scores[:, selected] = -torch.inf
+                scores.scatter_(1, lookup, -torch.inf)
+                outside.append(scores.amax(dim=1))
+        x, base, rivals, targets = map(torch.cat, (features, bases, outside, originals))
+        target_cols = torch.tensor([columns.get(row[2], -1) for row in samples], device=codec.device)
+        selected_target = target_cols[:, None] == torch.arange(len(ids), device=codec.device)
+        weights = torch.tensor([1 + row[0] / 8 if row[0] else 8 for row in samples], device=codec.device)
+        optimizer = torch.optim.AdamW([a, b], lr=0.035)
+        initial_loss = None
+        for _ in range(32):
+            optimizer.zero_grad()
+            adjusted = base + (x @ a.T) @ b.T
+            target_delta = ((adjusted - base) * selected_target).sum(dim=1)
+            best_rival = torch.maximum(rivals, adjusted.masked_fill(selected_target, -torch.inf).amax(dim=1))
+            loss = (torch.nn.functional.softplus(best_rival - targets - target_delta) * weights).mean()
+            if initial_loss is None:
+                initial_loss = loss.item()
+            loss.backward()
+            optimizer.step()
+        display.log(f"Rank-0 training loss {initial_loss:.3f} → {loss.item():.3f}")
     data = bytearray()
     append_rank(data, len(ids))
     for token in ids:
@@ -599,74 +682,33 @@ def train_lora(codec, prompt, tokens, display):
     return bytes(data)
 
 
-def estimate_rank_bits(ranks, counts):
-    # Both trials encode the same token count, so the common log2(total) cancels.
-    bits = 0
-    for rank in ranks:
-        bits -= log2(counts[rank_symbol(rank)])
-        if rank >= RANK_TAIL:
-            bits += 8 * max(1, ((rank - RANK_TAIL).bit_length() + 6) // 7)
-    return bits
-
-
-def probe_ranks(codec, adapter, pending, tokens):
-    ranks = []
-    for token in tokens:
-        logits = adapter.logits(codec.hidden(pending)[-1])
-        ranks.append(codec.rank(logits, token))
-        pending = [token]
-    return ranks, logits
-
-
-def adaptive_ranks(codec, prompt, display, adapter, tokens):
-    history = deque(prompt, maxlen=RESUME_CONTEXT)
-    ranks, split_table = [], bytearray()
-    counts = [1] * (RANK_TAIL + 1)
-    position = block_start = last_split = 0
-    codec.cache = None
-    pending = list(history)
-    stride = RESUME_CONTEXT * 2
-    lookahead = RESUME_CONTEXT // 2
-    while position < len(tokens):
-        block_position = position - block_start
-        if block_position == LORA_CONTEXT:
-            codec.cache = None
-            pending = list(history)
-            block_start = position
-            block_position = 0
-        trial = (block_position > 0 and block_position % stride == 0
-                 and block_position + lookahead <= LORA_CONTEXT
-                 and position + lookahead <= len(tokens))
-        segment = tokens[position:position + (lookahead if trial else 1)]
-        segment_ranks, logits = probe_ranks(codec, adapter, pending, segment)
-        if trial:
-            # The continuation already consumed the probe. Keep its cache if the fresh one loses.
-            continued_cache = codec.cache
-            codec.cache = None
-            reset_ranks, reset_logits = probe_ranks(codec, adapter, list(history), segment)
-            gain = estimate_rank_bits(segment_ranks, counts) - estimate_rank_bits(reset_ranks, counts)
-            boundary = bytearray()
-            append_rank(boundary, position - last_split)
-            overhead = len(boundary) + (0 if split_table else 1)
-            if gain > 8 * overhead:
-                segment_ranks, logits = reset_ranks, reset_logits
-                split_table.extend(boundary)
-                block_start = last_split = position
-                display.log(f"Reset at token {position + 1:,}: estimated savings {gain / 8:.1f} B"
-                            f" for {overhead} B of boundary data")
+def batch_rank_stream(codec, prompt, display, adapter, count, lanes, *, tokens=None, reader=None):
+    encoding = reader is None
+    result = [] if encoding else [0] * count
+    for starts in block_batches(count, lanes):
+        codec.cache = None
+        pending = [prompt] * len(starts)
+        longest = min(LORA_CONTEXT, count - starts[0])
+        for offset in range(longest):
+            scores = adapter.batch_logits(codec.hidden_batch(pending)[:, -1])
+            active = len(starts) - (starts[-1] + offset >= count)
+            positions = [start + offset for start in starts[:active]]
+            if encoding:
+                next_tokens = [tokens[position] for position in positions]
+                ranks = codec.batch_ranks(scores[:active], next_tokens)
+                result.extend(ranks)
             else:
-                codec.cache = continued_cache
-            del continued_cache
-        for rank in segment_ranks:
-            counts[rank_symbol(rank)] += 1
-        ranks.extend(segment_ranks)
-        history.extend(segment)
-        pending = [segment[-1]]
-        display.step(codec, logits, segment[-1], segment_ranks, encoding=True)
-        position += len(segment)
-    if split_table:
-        split_table.append(0)
-    return ranks, split_table
+                ranks = [reader.read(codec.config.vocab_size) for _ in positions]
+                next_tokens = [codec.token_at_rank(row, rank) for row, rank in zip(scores, ranks)]
+                for position, token in zip(positions, next_tokens):
+                    result[position] = token
+            display.step(codec, scores[active - 1], next_tokens[-1], ranks, encoding=encoding)
+            pending = [[token] for token in next_tokens]
+            if active != len(starts):
+                # Preserve the exact batch shape after the final, shorter lane has ended.
+                pending.append([prompt[-1]])
+    codec.cache = None
+    return result
 
 
 def read_split_table(payload, count):
@@ -740,10 +782,12 @@ def encode(source, prefix, display, label="Encoding", device="auto"):
     if not tokens or codec.text(tokens) != suffix:
         raise UnrankableText("the tokenizer cannot round-trip this input exactly")
     prompt = (codec.tokens(prefix) or [codec.config.eos_token_id])[-RESUME_CONTEXT:]
-    trained = train_lora(codec, prompt, tokens, display)
+    lanes = CUDA_BLOCK_BATCH if codec.device == "cuda" else 1
+    lanes = min(lanes, (len(tokens) + LORA_CONTEXT - 1) // LORA_CONTEXT)
+    trained = train_lora(codec, prompt, tokens, display, lanes)
     display.log(f"Stored output LoRA: {len(trained)} B")
-    display.start(label, len(tokens), codec.hardware)
-    ranks, split_table = adaptive_ranks(codec, prompt, display, read_lora(codec, trained), tokens)
+    display.start(label, len(tokens), f"{codec.hardware} · batch {lanes}")
+    ranks = batch_rank_stream(codec, prompt, display, read_lora(codec, trained), len(tokens), lanes, tokens=tokens)
     metadata = {
         "model": MODEL,
         "revision": REVISION,
@@ -752,16 +796,19 @@ def encode(source, prefix, display, label="Encoding", device="auto"):
         "tokens": len(tokens),
         "sha256": digest,
         "level": 3,
+        "lanes": lanes,
         "adapter_bytes": len(trained),
     }
     if codec.profile:
         metadata["device"] = codec.profile
     coded_ranks = entropy_ranks(ranks)
-    display.record_encoding(len(ranks), len(coded_ranks), len(trained), len(split_table))
-    magic = ADAPTIVE_LORA_MAGIC if split_table else LORA_MAGIC
-    payload = bytes(split_table) + trained + coded_ranks
+    hits = ranks.count(0)
+    escapes = sum(rank >= RANK_TAIL for rank in ranks)
+    display.log(f"Encoded ranks: {hits:,}/{len(ranks):,} rank #0, {escapes:,} ESC")
+    display.record_encoding(len(ranks), len(coded_ranks), len(trained), hits, escapes)
+    payload = trained + coded_ranks
     header = json.dumps(metadata, separators=(",", ":")).encode("ascii")
-    return magic + header + b"\n" + payload, len(tokens), len(payload)
+    return BATCH_LORA_MAGIC + header + b"\n" + payload, len(tokens), len(payload)
 
 
 def decode(inner, display, label="Decoding"):
@@ -770,7 +817,9 @@ def decode(inner, display, label="Decoding"):
         if not separator or sha256(source).hexdigest().encode("ascii") != digest:
             raise ValueError("decoded text checksum mismatch")
         return source
-    if inner.startswith(ADAPTIVE_LORA_MAGIC):
+    if inner.startswith(BATCH_LORA_MAGIC):
+        magic = BATCH_LORA_MAGIC
+    elif inner.startswith(ADAPTIVE_LORA_MAGIC):
         magic = ADAPTIVE_LORA_MAGIC
     elif inner.startswith(LORA_MAGIC):
         magic = LORA_MAGIC
@@ -798,6 +847,9 @@ def decode(inner, display, label="Decoding"):
     if profile is not None and (not isinstance(profile, dict) or profile.get("type") != "cuda"):
         raise ValueError("unsupported inference device in the archive")
     splits = ()
+    lanes = metadata.get("lanes")
+    if magic == BATCH_LORA_MAGIC and (type(lanes) is not int or not 1 <= lanes <= CUDA_BLOCK_BATCH or not count):
+        raise ValueError("invalid block batch size or token count")
     if magic == ADAPTIVE_LORA_MAGIC:
         splits, payload = read_split_table(payload, count)
         if size > len(payload):
@@ -805,11 +857,15 @@ def decode(inner, display, label="Decoding"):
     codec = ranker(device_for("cuda" if profile else "cpu"))
     if profile != codec.profile:
         raise ValueError(f"decoding requires the encoder's device profile: {profile}")
-    display.start(label, count, codec.hardware)
     trained = read_lora(codec, payload[:size])
     reader = RankEntropyReader(payload[size:])
     prompt = (codec.tokens(prefix) or [codec.config.eos_token_id])[-RESUME_CONTEXT:]
-    tokens = lora_ranks(codec, prompt, display, trained, reader, count, splits)
+    if magic == BATCH_LORA_MAGIC:
+        display.start(label, count, f"{codec.hardware} · batch {lanes}")
+        tokens = batch_rank_stream(codec, prompt, display, trained, count, lanes, reader=reader)
+    else:
+        display.start(label, count, codec.hardware)
+        tokens = lora_ranks(codec, prompt, display, trained, reader, count, splits)
     reader.check_end()
     source = (prefix + codec.text(tokens)).encode("utf-8")
     if sha256(source).hexdigest() != digest:
