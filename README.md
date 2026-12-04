@@ -59,4 +59,13 @@ cmp tokz "$out/tokz.restored"
 wc -c tokz "$out/tokz.zst" "$out/tokz.tokz"
 ```
 
+实测时的文件列表。
+
+```text
+.rwxr-xr-x   24k lightjunction  4 12月  21:00 tokz
+.rw-r--r--  3.1k lightjunction  4 12月  21:05 tokz.tokz
+.rwxr-xr-x   24k lightjunction  4 12月  21:00 tokz.tokz.decompress
+.rw-r--r--  8.0k lightjunction  4 12月  21:13 tokz.zst
+```
+
 另一个 158-token 样本在 RTX 4060 Laptop GPU 上实测压缩约 30 tok/s、解压约 36 tok/s，计入首次推理，排除模型加载。接下来先测清每个 token 的推理与排名开销，再提高吞吐量，同时用逐字节往返和纯 zstd 对照检查每次改动。
