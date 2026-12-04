@@ -15,6 +15,7 @@ from math import isfinite, log2
 import os
 from pathlib import Path
 from random import Random
+import re
 from shutil import disk_usage
 from shlex import join
 import stat
@@ -42,6 +43,11 @@ ADAPTIVE_LORA_MAGIC = b"ZTOK-LORA-2\n"
 BATCH_LORA_MAGIC = b"ZTOK-LORA-3\n"
 PACKED_LORA_MAGIC = b"ZTOK-LORA-4\n"
 CACHED_LORA_MAGIC = b"ZTOK-LORA-5\n"
+COMPACT_LORA_MAGIC = b"ZTOK-LORA-6\n"
+HASH_MAGIC = b"ZTOK-HASH-1\n"
+HASH_TAG = b"sha256:"
+HASH_MARKER = b"sha256:<>"
+HASH_PATTERN = re.compile(rb"sha256:([0-9a-f]{64})(?![0-9A-Fa-f])")
 RAW_MAGIC = b"ZTOK-RAW-1\n"
 FILE_MAGIC = b"ZTOK-FILE-1\n"
 TAR_MAGIC = b"ZTOK-TAR-1\n"
@@ -606,7 +612,29 @@ def block_batches(count, lanes):
         yield range(start, min(count, start + LORA_CONTEXT * lanes), LORA_CONTEXT)
 
 
-def choose_batch_size(codec, prompt, tokens, limit):
+def cuda_step_time(codec, context, token, lanes, capture):
+    codec.cache = None
+    inputs = [[token]] * lanes
+    targets = [token] * lanes
+    cuda = codec.torch.cuda
+    try:
+        codec.hidden_batch([context] * lanes)
+        codec.hidden_batch(inputs)
+        cuda.synchronize()
+        start = monotonic()
+        with codec.torch.inference_mode():
+            for _ in range(8):
+                hidden = codec.hidden_batch(inputs)[:, -1].contiguous()
+                codec.batch_ranks(codec.model.lm_head(hidden), targets)
+                if capture:
+                    hidden.cpu()
+        cuda.synchronize()
+        return (monotonic() - start) / 8
+    finally:
+        codec.cache = None
+
+
+def choose_batch_size(codec, prompt, tokens, limit, display=None, *, capture=True):
     if limit is not None and (type(limit) is not int or not 1 <= limit <= MAX_BLOCK_BATCH):
         raise ValueError(f"batch size must be between 1 and {MAX_BLOCK_BATCH}")
     blocks = (len(tokens) + LORA_CONTEXT - 1) // LORA_CONTEXT
@@ -633,7 +661,28 @@ def choose_batch_size(codec, prompt, tokens, limit):
             codec.cache = None
     budget = free + reusable
     reserve = max(512 * 1024 * 1024, budget // 5)
-    return max(1, min(lanes, (budget - reserve) // max(1, peak)))
+    cap = max(1, min(lanes, (budget - reserve) // max(1, peak)))
+    if blocks < 24 or cap < 4:
+        return cap
+    # Timing a few full prediction steps catches throughput drops below the memory limit.
+    context = prompt + tokens[:LORA_CONTEXT // 2]
+    token = tokens[LORA_CONTEXT // 2]
+    candidates = sorted({cap, *(n for n in (4, 8, 16, 32) if n <= cap)})
+    results = []
+    for candidate in candidates:
+        try:
+            per_step = cuda_step_time(codec, context, token, candidate, capture)
+        except codec.torch.OutOfMemoryError:
+            codec.torch.cuda.empty_cache()
+            break
+        results.append((((blocks + candidate - 1) // candidate) * per_step, candidate, per_step))
+    if not results:
+        return 1
+    _, chosen, _ = min(results)
+    if display is not None:
+        summary = ", ".join(f"{n}: {n / step:,.0f} tok/s" for _, n, step in results)
+        display.log(f"CUDA batch probe ({summary}); selected {chosen}")
+    return chosen
 
 
 def rank_cost(rank):
@@ -920,6 +969,7 @@ def encode_rounds(codec, prompt, tokens, lanes, display, label, lora_steps, roun
         display.start(f"{label} · base pass", count, f"{codec.hardware} · batch {lanes}")
         ranks = batch_rank_stream(codec, prompt, display, None, count, lanes, tokens=tokens,
                                   tape=tape if rounds else None, contiguous=True)
+        base_ranks = ranks
         best_hits, best_escapes = rank_summary(ranks)
         display.log(f"Base pass: {-best_hits:,}/{count:,} rank #0, {best_escapes:,} ESC")
         best, initial_escapes = None, best_escapes
@@ -940,11 +990,7 @@ def encode_rounds(codec, prompt, tokens, lanes, display, label, lora_steps, roun
             prior_score = (best_hits, best_escapes, len(entropy_ranks(ranks)))
             if escapes <= initial_escapes and score < prior_score:
                 best, ranks, best_hits, best_escapes = trained, candidate, hits, escapes
-        if best is None:
-            a = codec.torch.zeros((LORA_RANK, LORA_FEATURES))
-            b = codec.torch.zeros((1, LORA_RANK))
-            best = pack_lora([tokens[0]], a, b)
-        return best, ranks
+        return best or b"", ranks, base_ranks
 
 
 def read_split_table(payload, count):
@@ -1018,8 +1064,27 @@ def encoder_ranker(request, display):
     return ranker("cpu")
 
 
-def encode(source, prefix, display, label="Encoding", device="auto", *, lora_steps=DEFAULT_LORA_STEPS,
-           batch_size=None, lora_rounds=DEFAULT_LORA_ROUNDS, measure=len):
+def compact_profile(profile):
+    metadata = json.dumps([runtime_versions(), profile], sort_keys=True, separators=(",", ":"))
+    return sha256(metadata.encode("utf-8")).digest()[:16]
+
+
+def compact_rank_streams(ranks, adapter, prefix, digest, lanes, profile):
+    prefix_bytes = prefix.encode("utf-8")
+    header = bytearray()
+    for field in (len(ranks), lanes, len(adapter), len(prefix_bytes)):
+        append_rank(header, field)
+    body = bytes(header) + compact_profile(profile) + digest + prefix_bytes + adapter
+    flags = int(profile is not None)
+    coded = entropy_ranks(ranks)
+    yield COMPACT_LORA_MAGIC + bytes([flags]) + body + coded, len(coded), "rANS"
+    varints = bytearray()
+    for rank in ranks:
+        append_rank(varints, rank)
+    yield COMPACT_LORA_MAGIC + bytes([flags | 2]) + body + varints, len(varints), "varint"
+
+
+def encode_text(source, prefix, display, label, device, lora_steps, batch_size, lora_rounds, measure):
     if type(lora_rounds) is not int or lora_rounds < 0:
         raise ValueError("LoRA rounds must be a non-negative integer")
     text = source.decode("utf-8")
@@ -1035,11 +1100,12 @@ def encode(source, prefix, display, label="Encoding", device="auto", *, lora_ste
     if not tokens or codec.text(tokens) != suffix:
         raise UnrankableText("the tokenizer cannot round-trip this input exactly")
     prompt = (codec.tokens(prefix) or [codec.config.eos_token_id])[-RESUME_CONTEXT:]
-    lanes = choose_batch_size(codec, prompt, tokens, batch_size)
+    lanes = choose_batch_size(codec, prompt, tokens, batch_size, display, capture=bool(lora_rounds))
     display.log(f"Block batch size: {lanes}")
     while True:
         try:
-            trained, ranks = encode_rounds(codec, prompt, tokens, lanes, display, label, lora_steps, lora_rounds)
+            trained, ranks, base_ranks = encode_rounds(codec, prompt, tokens, lanes, display, label,
+                                                       lora_steps, lora_rounds)
         except codec.torch.OutOfMemoryError:
             codec.cache = None
             if codec.device != "cuda" or (lanes == 1 and device != "auto"):
@@ -1053,38 +1119,84 @@ def encode(source, prefix, display, label="Encoding", device="auto", *, lora_ste
         else:
             lanes //= 2
             display.log(f"CUDA out of memory; retrying with {lanes} blocks per batch")
+    options = [(base_ranks, b"")]
+    if trained:
+        options.append((ranks, trained))
+    candidates = (
+        (inner, rank_bytes, rank_codec, order, adapter)
+        for order, adapter in options
+        for inner, rank_bytes, rank_codec in compact_rank_streams(
+            order, adapter, prefix, bytes.fromhex(digest), lanes, codec.profile
+        )
+    )
+    inner, rank_bytes, rank_codec, ranks, adapter = min(candidates, key=lambda candidate: measure(candidate[0]))
+    if trained and not adapter:
+        display.log("Base-model ranks produce a smaller archive than the trained adapter")
+    trained = adapter
     display.log(f"Stored output LoRA: {len(trained)} B")
-    # The packed format identifies this pinned Qwen model, revision and encoder level.
-    metadata = {
-        "runtime": runtime_versions(),
-        "prefix": prefix,
-        "tokens": len(tokens),
-        "sha256": digest,
-        "lanes": lanes,
-        "adapter_bytes": len(trained),
-    }
-    if codec.profile:
-        metadata["device"] = codec.profile
-    def build(coded, header):
-        return CACHED_LORA_MAGIC + json.dumps(header, separators=(",", ":")).encode("ascii") + b"\n" + trained + coded
-
-    coded_ranks = entropy_ranks(ranks)
-    inner = build(coded_ranks, metadata)
-    varints = bytearray()
-    for rank in ranks:
-        append_rank(varints, rank)
-    varint_inner = build(bytes(varints), {**metadata, "rank_codec": "varint"})
-    rank_codec = "rANS"
-    if measure(varint_inner) < measure(inner):
-        inner, coded_ranks, rank_codec = varint_inner, varints, "varint"
     hits = ranks.count(0)
     escapes = sum(rank >= RANK_TAIL for rank in ranks)
     display.log(f"Encoded ranks ({rank_codec}): {hits:,}/{len(ranks):,} rank #0, {escapes:,} ESC")
-    display.record_encoding(len(ranks), len(coded_ranks), len(trained), hits, escapes)
-    return inner, len(tokens), len(trained) + len(coded_ranks)
+    display.record_encoding(len(ranks), rank_bytes, len(trained), hits, escapes)
+    return inner, len(tokens), len(trained) + rank_bytes
 
 
-def decode(inner, display, label="Decoding"):
+def encode(source, prefix, display, label="Encoding", device="auto", *, lora_steps=DEFAULT_LORA_STEPS,
+           batch_size=None, lora_rounds=DEFAULT_LORA_ROUNDS, measure=len):
+    prefix_bytes = prefix.encode("utf-8")
+    digests = bytearray()
+    side = b""
+    if HASH_TAG in source and HASH_MARKER not in source and source.startswith(prefix_bytes):
+        def replace_hash(match):
+            digests.extend(bytes.fromhex(match[1].decode("ascii")))
+            return HASH_MARKER
+
+        text = prefix_bytes + HASH_PATTERN.sub(replace_hash, source[len(prefix_bytes):])
+        if digests:
+            count = bytearray()
+            append_rank(count, len(digests) // 32)
+            side = HASH_MAGIC + sha256(source).digest() + count + digests
+            source = text
+            display.log(f"Packing {len(digests) // 32:,} SHA-256 values into {len(digests):,} B")
+    stream, count, size = encode_text(source, prefix, display, label, device, lora_steps, batch_size,
+                                      lora_rounds, lambda inner: measure(side + inner))
+    return side + stream, count, len(side) + size
+
+
+def decode_compact(payload, display, label):
+    if not payload or payload[0] & ~3:
+        raise ValueError("invalid compact rank flags")
+    flags = payload[0]
+    count, offset = read_rank(payload, 1, 1 << 63)
+    lanes, offset = read_rank(payload, offset, MAX_BLOCK_BATCH + 1)
+    size, offset = read_rank(payload, offset, 513)
+    prefix_size, offset = read_rank(payload, offset, len(payload) + 1)
+    max_lanes = min(MAX_BLOCK_BATCH, (count + LORA_CONTEXT - 1) // LORA_CONTEXT)
+    end = offset + 48 + prefix_size
+    if not 1 <= lanes <= max_lanes or end + size >= len(payload):
+        raise ValueError("invalid compact rank header")
+    fingerprint = payload[offset:offset + 16]
+    digest = payload[offset + 16:offset + 48]
+    prefix = payload[offset + 48:end].decode("utf-8")
+    codec = ranker(device_for("cuda" if flags & 1 else "cpu"))
+    if compact_profile(codec.profile) != fingerprint:
+        raise ValueError("decoding requires the original runtime versions and device profile")
+    adapter = read_lora(codec, payload[end:end + size]) if size else None
+    rank_reader = VarintRankReader if flags & 2 else RankEntropyReader
+    reader = rank_reader(payload[end + size:])
+    prompt = (codec.tokens(prefix) or [codec.config.eos_token_id])[-RESUME_CONTEXT:]
+    display.start(label, count, f"{codec.hardware} · batch {lanes}")
+    tokens = batch_rank_stream(codec, prompt, display, adapter, count, lanes, reader=reader, contiguous=True)
+    reader.check_end()
+    source = (prefix + codec.text(tokens)).encode("utf-8")
+    if sha256(source).digest() != digest:
+        raise ValueError("decoded text checksum mismatch")
+    return source
+
+
+def decode_text(inner, display, label):
+    if inner.startswith(COMPACT_LORA_MAGIC):
+        return decode_compact(inner[len(COMPACT_LORA_MAGIC):], display, label)
     if inner.startswith(RAW_MAGIC):
         digest, separator, source = inner[len(RAW_MAGIC):].partition(b"\n")
         if not separator or sha256(source).hexdigest().encode("ascii") != digest:
@@ -1160,6 +1272,31 @@ def decode(inner, display, label="Decoding"):
     if sha256(source).hexdigest() != digest:
         raise ValueError("decoded text checksum mismatch")
     return source
+
+
+def decode(inner, display, label="Decoding"):
+    if not inner.startswith(HASH_MAGIC):
+        return decode_text(inner, display, label)
+    payload = inner[len(HASH_MAGIC):]
+    if len(payload) <= 32:
+        raise ValueError("truncated SHA-256 stream")
+    count, start = read_rank(payload, 32, len(payload) // 32 + 1)
+    end = start + 32 * count
+    if not count or end >= len(payload):
+        raise ValueError("invalid SHA-256 stream length")
+    text = decode_text(payload[end:], display, label)
+    parts = text.split(HASH_MARKER)
+    if len(parts) != count + 1:
+        raise ValueError("SHA-256 placeholder count mismatch")
+    output = bytearray(parts[0])
+    for position, part in enumerate(parts[1:]):
+        digest_offset = start + position * 32
+        output.extend(HASH_TAG)
+        output.extend(payload[digest_offset:digest_offset + 32].hex().encode("ascii"))
+        output.extend(part)
+    if sha256(output).digest() != payload[:32]:
+        raise ValueError("decoded text checksum mismatch")
+    return bytes(output)
 
 
 def looks_random(data):
