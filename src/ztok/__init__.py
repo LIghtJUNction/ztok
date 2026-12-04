@@ -13,9 +13,12 @@ import json
 from math import isfinite, log2
 import os
 from pathlib import Path
+from shlex import join
 import stat
 from struct import pack, unpack_from
 import sys
+import tarfile
+from tempfile import TemporaryFile
 from time import monotonic, strftime
 
 
@@ -34,6 +37,7 @@ MODELS_DIR = Path(__file__).resolve().parents[2] / "models"
 LORA_MAGIC = b"ZTOK-LORA-1\n"
 RAW_MAGIC = b"ZTOK-RAW-1\n"
 FILE_MAGIC = b"ZTOK-FILE-1\n"
+TAR_MAGIC = b"ZTOK-TAR-1\n"
 ZSTD_SUFFIXES = (".zst", ".zstd")
 CPU_THREADS = 4
 RESUME_CONTEXT = 64
@@ -633,12 +637,16 @@ def zstd_compressor():
 
 
 def regular_file_info(source):
-    if source.is_dir():
-        raise ValueError("ztok compresses one file. Use tar to archive a directory first.")
     info = source.stat()
     if not stat.S_ISREG(info.st_mode):
         raise ValueError(f"input must be a regular file: {source}")
     return info
+
+
+def file_header(name, mode, mtime, ranked):
+    metadata = [name, mode & 0o777, mtime, ranked]
+    header = json.dumps(metadata, separators=(",", ":")).encode("ascii")
+    return FILE_MAGIC + header + b"\n"
 
 
 def pack_file(source, prefix, display, device):
@@ -648,9 +656,7 @@ def pack_file(source, prefix, display, device):
     compressor = zstd_compressor()
 
     def compress(data, ranked):
-        header = json.dumps([name, info.st_mode & 0o777, info.st_mtime_ns, ranked],
-                            separators=(",", ":")).encode("ascii")
-        return compressor.compress(FILE_MAGIC + header + b"\n" + data)
+        return compressor.compress(file_header(name, info.st_mode, info.st_mtime_ns, ranked) + data)
 
     archived = data.startswith(COMPRESSED_SIGNATURES) or data[257:262] == b"ustar"
     if not prefix and (not data or archived):
@@ -663,13 +669,9 @@ def pack_file(source, prefix, display, device):
             raise
         display.log(f"Skipping the model for {name!r}: {exc}")
         return compress(data, False)
-    plain = compress(data, False)
-    if not ranked.startswith(RAW_MAGIC):
-        compressed = compress(ranked, True)
-        if len(compressed) < len(plain):
-            return compressed
-        display.log(f"Storing original bytes for {name!r}: model stream did not reduce archive size")
-    return plain
+    if ranked.startswith(RAW_MAGIC):
+        return compress(data, False)
+    return compress(ranked, True)
 
 
 def check_destination(path):
@@ -689,8 +691,13 @@ def new_output(path):
 
 
 def write_file(path, content, mode=None, mtime=None):
+    write_chunks(path, (content,), mode, mtime)
+
+
+def write_chunks(path, chunks, mode=None, mtime=None):
     with new_output(path) as output:
-        output.write(content)
+        for chunk in chunks:
+            output.write(chunk)
         output.flush()
         if mode is not None:
             os.fchmod(output.fileno(), mode)
@@ -710,6 +717,125 @@ def compress_zstd_file(source, destination):
     return written
 
 
+def directory_output_error(args):
+    suffix = args.output.suffix
+    if suffix:
+        name = f"{args.output.stem}.tar{suffix}"
+    else:
+        name = args.output.name + (".tar.zst" if args.level == 0 else ".tar.ztok")
+    corrected = args.output.with_name(name)
+    command = ["ztok", "compress"]
+    if args.level == 0:
+        command.extend(("-l", "0"))
+    if args.device != "auto":
+        command.extend(("--device", args.device))
+    if str(args.input).startswith("-") or str(corrected).startswith("-"):
+        command.append("--")
+    command.extend((str(args.input), str(corrected)))
+    return ValueError(f"directory output suffix must include .tar (e.g. .tar.ztok or .tar.zst)\n"
+                      f"Run: {join(command)}")
+
+
+def write_tar_record(stream, raw, start, size):
+    if size == 0:
+        return
+    stream.write(pack("<BQ", 0, size))
+    raw.seek(start)
+    while size:
+        chunk = raw.read(min(size, 64 * 1024))
+        if not chunk:
+            raise ValueError("tar input ended before its expected size")
+        stream.write(chunk)
+        size -= len(chunk)
+
+
+def encode_tar(raw, stream, display, device):
+    raw.seek(0)
+    size = os.fstat(raw.fileno()).st_size
+    position = 0
+    stream.write(TAR_MAGIC)
+    with tarfile.open(fileobj=raw, mode="r:") as archive:
+        for member in archive:
+            start = member.offset_data
+            if member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE) or member.sparse is not None:
+                continue
+            if start < position or member.size < 0 or start + member.size > size:
+                raise ValueError("invalid tar member bounds")
+            if not member.size:
+                continue
+            raw.seek(start)
+            sample = raw.read(min(member.size, 8192))
+            if b"\0" in sample or sample.startswith(COMPRESSED_SIGNATURES):
+                continue
+            if sample[257:262] == b"ustar":
+                continue
+            raw.seek(start)
+            data = raw.read(member.size)
+            try:
+                ranked, _, _ = encode(data, "", display, f"Encoding {member.name!r}", device)
+            except (UnicodeDecodeError, UnrankableText):
+                continue
+            if ranked.startswith(RAW_MAGIC):
+                continue
+            write_tar_record(stream, raw, position, start - position)
+            stream.write(pack("<BQ", 1, len(ranked)))
+            stream.write(ranked)
+            position = start + member.size
+    write_tar_record(stream, raw, position, size - position)
+
+
+def decode_tar(payload, display):
+    view = memoryview(payload)
+    offset = len(TAR_MAGIC)
+    while offset < len(view):
+        if len(view) - offset < 9:
+            raise ValueError("truncated tar record header")
+        kind, size = unpack_from("<BQ", view, offset)
+        offset += 9
+        end = offset + size
+        if end > len(view) or kind not in (0, 1):
+            raise ValueError("invalid tar record")
+        chunk = view[offset:end]
+        yield decode(bytes(chunk), display, "Decoding tar member") if kind == 1 else chunk
+        offset = end
+
+
+def compress_tar_file(raw, destination, header, display, device):
+    with new_output(destination) as output:
+        with zstd_compressor().stream_writer(output, closefd=False) as stream:
+            stream.write(header)
+            encode_tar(raw, stream, display, device)
+        return output.tell()
+
+
+def compress_directory(source, destination, level, display, device):
+    root = source.resolve()
+    name = source.name or root.name or "root"
+    target = destination.resolve()
+    excluded = None
+    if target.is_relative_to(root):
+        excluded = (Path(name) / target.relative_to(root)).as_posix()
+
+    def exclude_output(member):
+        return None if member.name == excluded else member
+
+    display.start(f"Archiving {str(source)!r} as tar")
+    if level == 0:
+        with new_output(destination) as output:
+            with zstd_compressor().stream_writer(output, closefd=False) as stream:
+                with tarfile.open(fileobj=stream, mode="w|") as archive:
+                    archive.add(root, arcname=name, filter=exclude_output)
+            return output.tell()
+    suffixes = destination.suffixes
+    outer_suffixes = "".join(suffixes[suffixes.index(".tar") + 1:])
+    tar_name = destination.name.removesuffix(outer_suffixes)
+    with TemporaryFile(dir=destination.parent) as raw:
+        with tarfile.open(fileobj=raw, mode="w|") as archive:
+            archive.add(root, arcname=name, filter=exclude_output)
+        header = file_header(tar_name, 0o644, root.stat().st_mtime_ns, True)
+        return compress_tar_file(raw, destination, header, display, device)
+
+
 def unpack_file(inner, output, directory, display):
     header, separator, payload = inner[len(FILE_MAGIC):].partition(b"\n")
     metadata = json.loads(header)
@@ -722,10 +848,13 @@ def unpack_file(inner, output, directory, display):
         raise ValueError("invalid archived file metadata")
     destination = output or (directory / name)
     check_destination(destination)
-    data = decode(payload, display, f"Decoding {name!r}") if ranked else payload
     if output is None:
         directory.mkdir(parents=True, exist_ok=True)
-    write_file(destination, data, mode, mtime)
+    if ranked and payload.startswith(TAR_MAGIC):
+        write_chunks(destination, decode_tar(payload, display), mode, mtime)
+    else:
+        data = decode(payload, display, f"Decoding {name!r}") if ranked else payload
+        write_file(destination, data, mode, mtime)
     return destination
 
 
@@ -767,15 +896,35 @@ def zstd_output_path(source, output, directory):
 
 
 def run(args, display):
+    directory_input = args.mode == "compress" and args.input.is_dir()
+    if directory_input:
+        if ".tar" not in args.output.suffixes:
+            raise directory_output_error(args)
+        if args.prefix:
+            raise ValueError("--prefix is only supported for file inputs")
     if args.output is not None:
         if args.mode == "decompress" and args.dir is not None:
             raise ValueError("choose an output path or --dir")
         check_destination(args.output)
     if args.mode == "compress":
+        if directory_input:
+            size = compress_directory(args.input, args.output, args.level, display, args.device)
+            return f"{args.output} ({size} B)"
         if args.level == 0:
             size = compress_zstd_file(args.input, args.output)
             return f"{args.output} ({size} B)"
         display.start(f"Reading {str(args.input)!r}")
+        if not args.prefix:
+            info = regular_file_info(args.input)
+            with args.input.open("rb") as raw:
+                if args.input.suffix == ".tar" or raw.read(262)[257:262] == b"ustar":
+                    header = file_header(args.input.name, info.st_mode, info.st_mtime_ns, True)
+                    try:
+                        size = compress_tar_file(raw, args.output, header, display, args.device)
+                    except tarfile.ReadError:
+                        pass
+                    else:
+                        return f"{args.output} ({size} B)"
         result = pack_file(args.input, args.prefix, display, args.device)
         write_file(args.output, result)
         return f"{args.output} ({len(result)} B)"
@@ -813,7 +962,7 @@ def main():
     for mode, aliases, help_text in (
         ("encode", [], "write a raw model rank stream from UTF-8 text"),
         ("decode", [], "restore UTF-8 text from a raw model rank stream"),
-        ("compress", ["c"], "compress a single file to the specified output"),
+        ("compress", ["c"], "compress a file or tar and compress a directory"),
         ("decompress", ["d"], "restore an archive using its original name"),
     ):
         command = commands.add_parser(mode, aliases=aliases, help=help_text)
@@ -825,7 +974,9 @@ def main():
             command.add_argument("--level", "-l", type=int, choices=(0,),
                                  help="stream a plain zstd frame without interpreting its contents")
         else:
-            command.add_argument("output", type=Path)
+            command.add_argument("output", type=Path,
+                                 help="output filename (include .tar for a directory input)"
+                                 if mode == "compress" else None)
         if mode in ("encode", "compress"):
             command.add_argument("--prefix", default="", help="exact opening text to seed the model")
             command.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto",
@@ -843,7 +994,7 @@ def main():
         print(result)
     except KeyboardInterrupt:
         parser.exit(130, "ztok: interrupted\n")
-    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+    except (ImportError, OSError, RuntimeError, ValueError, tarfile.TarError) as exc:
         parser.exit(1, f"error: {exc}\n")
 
 

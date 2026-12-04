@@ -1,6 +1,6 @@
 # ztok
 
-用 Qwen3.5-0.8B 和 zstd 无损压缩单个文件。默认启用即时 LoRA，二进制、已压缩格式和高熵文件跳过模型。目录先用 tar 归档。
+用 Qwen3.5-0.8B 和 zstd 无损压缩文件或目录。默认启用即时 LoRA，二进制、已压缩格式和高熵文件跳过模型。目录自动打成 tar。
 
 ## 安装和使用
 
@@ -15,11 +15,12 @@ uv run ztok decompress notes.ztok restored.txt
 首次需要推理时，ztok 先找项目的 `models/` 目录和 Hugging Face 缓存，缺少权重时下载 [固定版本的 Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B/tree/2fc06364715b967f1860aea9cf38778875588b17)，约 1.75 GB。可以用 `ZTOK_MODEL_DIR` 指向已有的 Qwen 模型目录，或用 `HF_HUB_OFFLINE=1` 离线运行。
 
 ```sh
-tar -cf folder.tar folder/
-uv run ztok compress folder.tar folder.ztok
-uv run ztok decompress folder.ztok restored.tar
-tar -xf restored.tar
+uv run ztok compress folder/ folder.tar.ztok
+uv run ztok decompress folder.tar.ztok
+tar -xf folder.tar
 ```
+
+压缩目录时，输出后缀必须包含 `.tar`。例如 `folder.tar.ztok`，或第 0 档的 `folder.tar.zst`。写漏时，ztok 会报错并给出可复制的修正命令。默认档逐个检查 tar 成员，适合的文本文件分别用 Qwen 和即时 LoRA 编码，再用 zstd 压缩；第 0 档把 tar 直接交给 zstd。解压后得到完整的 tar 文件。已有的未压缩 tar 也支持按成员编码。
 
 解压默认恢复原文件名。可以用第二个参数指定输出路径，或用 `--dir` 指定恢复目录。支持别名 `c` 和 `d`，已有文件会报冲突。压缩默认优先使用 CUDA。`--device cpu` 或 `--device cuda` 可以显式选择。交互式终端会显示日志、当前 token 的概率分布和底部进度条。模型归档要求与编码侧匹配的推理环境。
 
@@ -39,7 +40,7 @@ uv run ztok decompress input.txt.zst restored.txt -l 0
 
 LoRA 冻结基础模型，从当前文件训练输出层的稀疏低秩增量。归档保存量化为 int8 的两个因子、缩放值和目标 token ID。解压读取这些参数，对同一个基础模型施加增量。
 
-如果模型归档没有省下空间，默认将原字节写入归档，再用 zstd 压缩。
+文本成功完成 Qwen 编码后，ztok 保留 LoRA 和排名流，归档大小可能超过原文件。
 
 ```sh
 uv run ztok compress input.txt input.ztok
