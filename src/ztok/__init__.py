@@ -221,33 +221,45 @@ class Display:
                 f"  ·  LoRA: {self.lora_bytes:,} B  ·  before zstd"
                 f"  ·  #0: {self.rank_hits:,}  ·  ESC: {self.rank_escapes:,}")
 
-    def ratio_checkpoint(self, label, size, source_size, adapter_size):
+    def ratio_checkpoint(self, label, size, source_size, adapter_size, rank_savings=0):
         ratio = size / source_size
         best = min(ratio, self.ratio_points[-1][4]) if self.ratio_points else ratio
-        self.ratio_points.append((label, size, adapter_size, ratio, best))
-        self.log(f"{label}: {size:,} B ({ratio:.2%}), LoRA {adapter_size:,} B · best {best:.2%}")
+        self.ratio_points.append((label, size, adapter_size, ratio, best, rank_savings))
+        self.log(f"{label}: {size:,} B ({ratio:.2%}), rank-only savings {rank_savings:+,} B"
+                 f", LoRA {adapter_size:,} B · best {best:.2%}")
 
-    def ratio_summary(self):
-        values = [row[4] for row in self.ratio_points]
-        low, high = values[-1], values[0]
-        width = min(24, len(values))
+    def ratio_curve(self, column, width=24):
+        values = [row[column] for row in self.ratio_points]
+        attempts = [row[3] for row in self.ratio_points]
+        low, high = min(attempts), max(attempts)
+        width = min(width, len(values))
         samples = [values[i * (len(values) - 1) // max(1, width - 1)] for i in range(width)]
         bars = "▁▂▃▄▅▆▇█"
         if high > low:
-            curve = "".join(bars[round(7 * (value - low) / (high - low))] for value in samples)
-        else:
-            curve = "▄" * width
-        status = "reached" if values[-1] <= self.ratio_target else "above target"
-        return f"{curve}  {values[0]:.2%} → {values[-1]:.2%} · target {self.ratio_target:.2%} ({status})"
+            return "".join(bars[round(7 * (value - low) / (high - low))] for value in samples)
+        return "▄" * width
+
+    def ratio_summary(self):
+        initial, best = self.ratio_points[0][4], self.ratio_points[-1][4]
+        status = "reached" if best <= self.ratio_target else "above target"
+        return f"{self.ratio_curve(4)}  {initial:.2%} → {best:.2%} · target {self.ratio_target:.2%} ({status})"
 
     def lower_panel(self, height, width):
         if not self.ratio_points:
             return self.rank_panel(height, width)
-        rows = [Text(self.ratio_summary(), style="bold cyan", overflow="fold")]
-        for label, size, adapter_size, ratio, _ in self.ratio_points[-max(1, height - 3):]:
-            rows.append(Text(f"{label:<11} {ratio:>7.2%}   {size:>8,} B   LoRA {adapter_size:,} B",
+        initial, best = self.ratio_points[0][4], self.ratio_points[-1][4]
+        columns = min(24, max(3, width - 12))
+        rows = [
+            Text(f"Best {initial:.2%} → {best:.2%}   Goal {self.ratio_target:.2%}", style="bold cyan"),
+            Text(f"Tried {self.ratio_curve(3, columns)}", style="yellow"),
+            Text(f"Best  {self.ratio_curve(4, columns)}", style="cyan"),
+            Text("Trial        Total       Rank saved    LoRA", style="dim", no_wrap=True, overflow="ellipsis"),
+        ]
+        for label, size, adapter_size, _, _, savings in self.ratio_points[-max(1, height - 4):]:
+            rows.append(Text(f"{label:<10} {size:>8,} B   {savings:>+7,} B   {adapter_size:>6,} B",
                              no_wrap=True, overflow="ellipsis"))
         return Panel(Group(*rows), title="Compression target", border_style="cyan")
+
     def activity(self):
         return f"{self.label}  ·  {self.backend}" if self.backend else self.label
 
@@ -1053,15 +1065,42 @@ def rank_summary(ranks):
     return -ranks.count(0), sum(rank >= RANK_TAIL for rank in ranks)
 
 
+def slim_lora_trial(adapter, tokens, baseline, ranks, byte_budget):
+    ids = adapter.ids.tolist()
+    rank = adapter.a.size(0)
+    columns = min(max(1, rank // 2), max(1, (byte_budget - 12) // (LORA_FEATURES + 3)))
+    rows = min(16, (len(ids) + 1) // 2, max(1, (byte_budget - 12 - columns * LORA_FEATURES) // (columns + 3)))
+    if rows == len(ids) and columns == rank:
+        return None
+
+    gains = dict.fromkeys(ids, 0.)
+    for token, before, after in zip(tokens, baseline, ranks):
+        if before != after and token in gains:
+            gains[token] += rank_cost(before) - rank_cost(after)
+    strengths = adapter.b.norm(dim=1).tolist()
+    keep_rows = sorted(sorted(range(len(ids)), key=lambda i: (gains[ids[i]], strengths[i]), reverse=True)[:rows])
+    importance = adapter.a.norm(dim=1) * adapter.b[keep_rows].norm(dim=0)
+    keep_columns = importance.topk(columns).indices.sort().values
+    return pack_lora([ids[i] for i in keep_rows], adapter.a[keep_columns], adapter.b[keep_rows][:, keep_columns])
+
+
 def target_rounds(codec, tape, base_ranks, lanes, display, lora_steps, rounds, target, source_size, measure):
     best, best_ranks = b"", base_ranks
-    best_size = measure(best_ranks, best)
+    baseline_size = best_size = best_rank_size = measure(best_ranks, best)
     display.ratio_target = target
     display.ratio_points.clear()
     display.ratio_checkpoint("base", best_size, source_size, 0)
+    if not rounds or best_size <= target * source_size:
+        return best, best_ranks
+    if not any(base_ranks):
+        display.log("Every token already ranks first; an adapter cannot improve the rank stream")
+        return best, best_ranks
     working, working_ranks = None, base_ranks
+    stalled = 0
+    closest_trial = float("inf")
     try:
         for capacity in LORA_CAPACITIES:
+            previous_size, previous_rank_size, previous_trial = best_size, best_rank_size, closest_trial
             for attempt in range(1, rounds + 1):
                 if best_size <= target * source_size:
                     return best, best_ranks
@@ -1069,7 +1108,8 @@ def target_rounds(codec, tape, base_ranks, lanes, display, lora_steps, rounds, t
                 label = f"r{capacity[0]}·{steps}"
                 trained = train_lora(codec, tape, working_ranks, display, working, max_steps=steps,
                                      capacity=capacity)
-                if trained and trained != working:
+                fresh = trained and trained != working
+                if fresh:
                     display.start(f"Testing compression · {label}", len(base_ranks), codec.hardware)
                     ranks = rerank_cached(codec, tape, read_lora(codec, trained), len(base_ranks), lanes, display)
                     working, working_ranks = trained, ranks
@@ -1077,9 +1117,41 @@ def target_rounds(codec, tape, base_ranks, lanes, display, lora_steps, rounds, t
                     working, working_ranks = None, base_ranks
                 data = working or b""
                 size = measure(working_ranks, data)
+                rank_size = measure(working_ranks, b"") if data else size
+                if data:
+                    closest_trial = min(closest_trial, size)
+                best_rank_size = min(best_rank_size, rank_size)
+                display.ratio_checkpoint(label, size, source_size, len(data), baseline_size - rank_size)
                 if size < best_size:
                     best, best_ranks, best_size = data, working_ranks, size
-                display.ratio_checkpoint(label, size, source_size, len(data))
+                elif fresh:
+                    savings = max(0, baseline_size - rank_size)
+                    adapter_cost = max(1, size - rank_size)
+                    byte_budget = len(data) * savings // adapter_cost
+                    slim = slim_lora_trial(read_lora(codec, data), tape.tokens, base_ranks, working_ranks, byte_budget)
+                    if not slim or slim == data:
+                        continue
+                    thin_label = f"slim {label}"
+                    display.start(f"Testing smaller adapter · {thin_label}", len(base_ranks), codec.hardware)
+                    ranks = rerank_cached(codec, tape, read_lora(codec, slim), len(base_ranks), lanes, display)
+                    slim_size = measure(ranks, slim)
+                    slim_rank_size = measure(ranks, b"")
+                    closest_trial = min(closest_trial, slim_size)
+                    best_rank_size = min(best_rank_size, slim_rank_size)
+                    display.ratio_checkpoint(thin_label, slim_size, source_size, len(slim),
+                                             baseline_size - slim_rank_size)
+                    if slim_size < size:
+                        working, working_ranks = slim, ranks
+                    if slim_size < best_size:
+                        best, best_ranks, best_size = slim, ranks, slim_size
+            if best_size < previous_size or (best_rank_size < previous_rank_size and closest_trial < previous_trial):
+                stalled = 0
+            else:
+                stalled += 1
+                working, working_ranks = best or None, best_ranks
+                if stalled == 2:
+                    display.log("Two capacity levels made no progress toward a smaller archive; stopping")
+                    break
     except KeyboardInterrupt:
         display.training_interrupted = True
         display.log("Training interrupted; writing the smallest complete archive found")
