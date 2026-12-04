@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compress files using Qwen token ranks and zstd."""
+"""Compress files using SmolLM2 token ranks and zstd."""
 
 import argparse
 from bisect import bisect_left, bisect_right
@@ -34,10 +34,10 @@ from rich.text import Text
 
 
 
-MODEL = "Qwen/Qwen3.5-0.8B"
-REVISION = "2fc06364715b967f1860aea9cf38778875588b17"
+MODEL = "HuggingFaceTB/SmolLM2-135M"
+REVISION = "93efa2f097d58c2a74874c7e644dbc9b0cee75a2"
 MODELS_DIR = Path(__file__).resolve().parents[2] / "models"
-VOCAB_MAGIC = b"ZTOK-VOCAB-1\n"
+VOCAB_MAGIC = b"ZTOK-SMOLLM2-1\n"
 HASH_MAGIC = b"ZTOK-HASH-1\n"
 HASH_TAG = b"sha256:"
 HASH_MARKER = b"sha256:<>"
@@ -66,9 +66,8 @@ def runtime_versions():
 def model_directory():
     from huggingface_hub import snapshot_download, try_to_load_from_cache
 
-    local = MODELS_DIR / "Qwen3.5-0.8B"
-    files = ("config.json", "tokenizer.json", "tokenizer_config.json",
-             "model.safetensors.index.json", "model.safetensors-00001-of-00001.safetensors")
+    local = MODELS_DIR / MODEL.rsplit("/", 1)[1]
+    files = ("config.json", "tokenizer.json", "tokenizer_config.json", "model.safetensors")
     if location := os.environ.get("ZTOK_MODEL_DIR"):
         local = Path(location).expanduser()
         if all((local / name).is_file() for name in files):
@@ -84,7 +83,7 @@ def model_directory():
     print(f"Downloading {MODEL} at {REVISION}…", file=sys.stderr, flush=True)
     try:
         return Path(snapshot_download(MODEL, revision=REVISION,
-                                      allow_patterns=["*.json", "*.safetensors", "merges.txt", "LICENSE"]))
+                                      allow_patterns=[*files, "special_tokens_map.json"]))
     except Exception as exc:
         raise RuntimeError(f"could not fetch model {MODEL}: {exc}") from exc
 
@@ -349,7 +348,7 @@ class UnrankableText(ValueError):
 class ModelRanker:
     def __init__(self, device):
         import torch
-        from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
+        from transformers import AutoTokenizer, LlamaForCausalLM
 
         torch.set_num_threads(CPU_THREADS)
         torch.use_deterministic_algorithms(True)
@@ -365,10 +364,10 @@ class ModelRanker:
         opts = {"local_files_only": True}
         print(f"Loading {MODEL} on {self.hardware}…", file=sys.stderr, flush=True)
         self.tokenizer = AutoTokenizer.from_pretrained(directory, **opts)
-        self.model = Qwen3_5ForConditionalGeneration.from_pretrained(
+        self.model = LlamaForCausalLM.from_pretrained(
             directory, dtype=torch.float32, attn_implementation="eager", **opts
         ).to(device).eval()
-        self.config = self.model.config.text_config
+        self.config = self.model.config
         self.cache = None
         self.batch_probe_peaks = {}
 
@@ -647,7 +646,7 @@ def encoder_ranker(request, display):
 
 
 def compact_profile(profile):
-    metadata = json.dumps([runtime_versions(), profile], sort_keys=True, separators=(",", ":"))
+    metadata = json.dumps([MODEL, REVISION, runtime_versions(), profile], sort_keys=True, separators=(",", ":"))
     return sha256(metadata.encode("utf-8")).digest()[:16]
 
 
@@ -959,7 +958,7 @@ def decode_text(inner, display, label):
             raise ValueError("decoded text checksum mismatch")
         return source
     if not inner.startswith(VOCAB_MAGIC):
-        raise ValueError("expected a block-vocabulary rank stream")
+        raise ValueError("expected a SmolLM2 block-vocabulary rank stream")
     data = inner[len(VOCAB_MAGIC):]
     if not data or data[0] & ~63 or (data[0] & 6) == 6 or ((data[0] & 16) and not (data[0] & 8)):
         raise ValueError("invalid vocabulary rank flags")
@@ -1449,7 +1448,7 @@ def run(args, display):
         if args.prefix:
             raise ValueError("--prefix is only supported for file inputs")
         if args.target_ratio is not None and args.output.suffix == ".tar":
-            raise ValueError("--target-ratio requires Qwen compression")
+            raise ValueError("--target-ratio requires model compression")
     if args.output is not None:
         if args.mode == "decompress" and args.dir is not None:
             raise ValueError("choose an output path or --dir")
@@ -1552,7 +1551,7 @@ def main():
                                  help="inference device (default: CUDA when available)")
             if mode == "compress":
                 command.add_argument("--level", "-l", type=int, choices=(0, 3), default=3,
-                                     help="0: native zstd; 3: Qwen block vocabulary; .zst/.zstd outputs use zstd")
+                                     help="0: native zstd; 3: SmolLM2 block vocabulary; .zst/.zstd outputs use zstd")
 
     args = parser.parse_args()
     if getattr(args, "batch_size", None) is not None and args.batch_size > MAX_BLOCK_BATCH:
@@ -1561,9 +1560,9 @@ def main():
         if args.output.suffix in ZSTD_SUFFIXES:
             args.level = 0
         if args.level == 0 and args.prefix:
-            parser.error("--prefix requires the Qwen inner encoder")
+            parser.error("--prefix requires the model encoder")
         if args.level == 0 and args.target_ratio is not None:
-            parser.error("--target-ratio requires the Qwen inner encoder")
+            parser.error("--target-ratio requires the model encoder")
     try:
         with Display(terminal=True) as display:
             result = run(args, display)
