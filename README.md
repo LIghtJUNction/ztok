@@ -45,11 +45,18 @@ zstd -dc input.qrank.zst > decoded.qrank
 用 `571a716` 版本的 `tokz` 源码作为输入，共 24,257 B、5,978 个 token。模型排名流占 6,131 B。加上归档结构并用 zstd 压缩后，归档为 **3,129 B**。同一源码直接用 `zstd -3` 压缩是 **8,001 B**。解压后的文件与原文 SHA-256 一致。这是一份 Python 源码的结果，其他输入的压缩率会不同。
 
 ```sh
-./tokz compress tokz bench.tokz --device cuda
-./tokz decompress bench.tokz bench.restored
-cmp tokz bench.restored
-wc -c tokz bench.tokz
-zstd -3 -c tokz | wc -c
+out=$(mktemp -d)
+
+# 两种方法都压缩项目根目录下的 Python 源文件 tokz
+zstd -3 -c tokz > "$out/tokz.zst"
+./tokz compress tokz "$out/tokz.tokz" --device cuda
+
+# 解压 tokz 归档并验证原文件和恢复文件一致
+./tokz decompress "$out/tokz.tokz" "$out/tokz.restored"
+sha256sum tokz "$out/tokz.restored"
+cmp tokz "$out/tokz.restored"
+
+wc -c tokz "$out/tokz.zst" "$out/tokz.tokz"
 ```
 
 另一个 158-token 样本在 RTX 4060 Laptop GPU 上实测压缩约 30 tok/s、解压约 36 tok/s，计入首次推理，排除模型加载。接下来先测清每个 token 的推理与排名开销，再提高吞吐量，同时用逐字节往返和纯 zstd 对照检查每次改动。
