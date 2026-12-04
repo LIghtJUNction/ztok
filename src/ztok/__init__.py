@@ -113,6 +113,9 @@ class Display:
         self.total = self.done = 0
         self.started = self.last_token = self.last_refresh = monotonic()
         self.prediction = None
+        self.recent_ranks = deque(maxlen=24)
+        self.encoding = True
+        self.rank_count = self.rank_bytes = self.lora_bytes = 0
         self.stack = ExitStack()
 
     def __enter__(self):
@@ -142,24 +145,43 @@ class Display:
         self.total = total
         self.done = 0
         self.prediction = None
+        self.recent_ranks.clear()
         self.started = self.last_token = self.last_refresh = monotonic()
         self.log(f"{label}: 0/{total} tokens" if total else label)
 
-    def step(self, codec, logits, token, rank):
+    def step(self, codec, logits, token, rank, *, encoding):
         self.done += 1
+        if self.dashboard:
+            self.recent_ranks.append(rank)
         now = monotonic()
         self.last_token = now
         if now - self.last_refresh < (0.2 if self.dashboard else 1) and self.done < self.total:
             return
         self.last_refresh = now
         if self.dashboard:
+            self.encoding = encoding
             self.prediction = codec.preview(logits, token, rank)
             actual, _, actual_rank, _, candidates = self.prediction
-            prediction = f"predict {candidates[0][0]} → {actual} (rank {actual_rank})"
+            if encoding:
+                symbol = str(actual_rank) if actual_rank < RANK_TAIL else f"ESC +{actual_rank - RANK_TAIL}"
+                prediction = f"Write {symbol}  ·  Actual {actual}  ·  Top {candidates[0][0]}"
+            else:
+                prediction = f"Read rank #{actual_rank}  →  {actual}"
             self.logs.append(f"{strftime('%H:%M:%S')}  {self.done:>6}  {prediction}")
             self.refresh()
         else:
             self.log(f"{self.activity()}  {self.status()}")
+
+    def record_encoding(self, count, rank_bytes, lora_bytes):
+        if self.dashboard:
+            self.rank_count += count
+            self.rank_bytes += rank_bytes
+            self.lora_bytes += lora_bytes
+            self.log(self.encoding_summary())
+
+    def encoding_summary(self):
+        return (f"{self.rank_count:,} token ranks → {self.rank_bytes:,} B (rANS + tail)"
+                f"  ·  LoRA: {self.lora_bytes:,} B  ·  before zstd")
 
     def activity(self):
         return f"{self.label}  ·  {self.backend}" if self.backend else self.label
@@ -183,38 +205,85 @@ class Display:
         self.live.refresh()
 
     def render(self):
-        height = self.console.size.height
-        preview_height = min(10, height - 7) if height >= 15 else 0
+        width, height = self.console.size
+        side_by_side = width >= 96 and height >= 15
+        body_height = max(1, height - 3)
+        preview_height = min(16, body_height - 5) if height >= 15 else 0
+        log_height = body_height if side_by_side else body_height - preview_height
         layout = Layout()
-        visible = list(self.logs.copy())[-max(1, height - preview_height - 5):]
+        visible = list(self.logs.copy())[-max(1, log_height - 2):]
         log = Panel(Group(*(Text(line, no_wrap=True, overflow="ellipsis") for line in visible)),
-                    title="ztok · Live log")
-        sections = [Layout(log)]
-        if preview_height:
-            panel = Panel(self.render_prediction(preview_height - 3), title="Next-token probabilities")
-            sections.append(Layout(panel, size=preview_height))
+                    title="ztok · Live log", border_style="bright_black")
+        body = Layout()
+        if side_by_side:
+            preview_width = min(68, max(46, width * 45 // 100))
+            panel = self.prediction_panel(body_height - 2, preview_width)
+            body.split_row(Layout(log), Layout(panel, size=preview_width))
+        elif preview_height:
+            body.split_column(Layout(log),
+                              Layout(self.prediction_panel(preview_height - 2, width), size=preview_height))
+        else:
+            body.update(log)
         footer = Group(Text(self.activity(), style="bold", no_wrap=True, overflow="ellipsis"),
                        Text(self.status(), no_wrap=True, overflow="ellipsis"),
                        ProgressBar(total=self.total or 1, completed=self.done))
-        sections.append(Layout(footer, size=3))
-        layout.split_column(*sections)
+        layout.split_column(body, Layout(footer, size=3))
         return layout
 
-    def render_prediction(self, limit):
-        if self.prediction is None:
-            return Text("Waiting for model predictions…", style="dim")
-        actual, token, rank, probability, candidates = self.prediction
-        lines = [Text(f"Actual {actual}  ·  token ID {token}  ·  rank {rank} (0-based)  ·  {probability:.2%}",
-                      style="bold cyan", no_wrap=True, overflow="ellipsis")]
-        for index, (value, candidate, chance) in enumerate(candidates[:limit]):
-            bar = "━" * min(18, max(1, round(chance * 18))) if chance else ""
-            line = Text(f"{index:>2}  {chance:>7.2%}  ")
-            line.append(f"{bar:18}  ", style="green")
-            line.append(f"{value}  ·  token ID {candidate}")
-            line.no_wrap = True
-            line.overflow = "ellipsis"
-            lines.append(line)
-        return Group(*lines)
+    def prediction_panel(self, height, width):
+        title = "Encoding a token" if self.encoding else "Decoding a token"
+        prediction = self.prediction
+        if prediction is None:
+            return Panel(Text("Waiting for the first token…", style="dim"), title=title)
+        actual, token, rank, probability, candidates = prediction
+
+        def line(label, value, style=""):
+            text = Text(no_wrap=True, overflow="ellipsis")
+            text.append(f"{label:<13}", style="dim")
+            text.append(value, style=style)
+            return text
+
+        source = line("Input token" if self.encoding else "Restored", f"{actual}  (ID {token})", "bold cyan")
+        ranking = line("Model rank", f"#{rank:,}  ·  {probability:.2%}")
+        symbol = line("rANS symbol", str(rank_symbol(rank)), "bold yellow")
+        if rank >= RANK_TAIL:
+            tail = bytearray()
+            append_rank(tail, rank - RANK_TAIL)
+            symbol.append("  (ESC: rank ≥ 32)", style="yellow")
+            remainder = line("Tail offset", f"+{rank - RANK_TAIL:,}  ·  hex {tail.hex(' ').upper()}")
+        else:
+            remainder = None
+        if self.encoding:
+            rows = [source, ranking, symbol]
+            if remainder is not None:
+                rows.append(remainder)
+        else:
+            rows = [symbol]
+            if remainder is not None:
+                rows.append(remainder)
+            rows.extend((ranking, source))
+
+        candidate_rows = max(0, min(5, height - len(rows) - 2))
+        if candidate_rows:
+            rows.extend((Text(), Text("Top candidates  ·  #0 = most likely", style="bold")))
+        bar_width = min(16, max(4, (width - 26) // 2))
+        for index, (value, candidate, chance) in enumerate(candidates[:candidate_rows]):
+            bar = "━" * max(1, round(chance * bar_width)) if chance else ""
+            row = Text(f"#{index}  {chance:>7.2%}  ", no_wrap=True, overflow="ellipsis")
+            row.append(f"{bar:<{bar_width}}  ", style="green")
+            row.append(value, style="bold cyan" if candidate == token else "")
+            rows.append(row)
+        recent = self.recent_ranks.copy()
+        if recent and len(rows) + 7 <= height:
+            stream = Text()
+            for recent_rank in recent:
+                stream.append(f"{rank_symbol(recent_rank):>2} ",
+                              style="yellow" if recent_rank >= RANK_TAIL else "")
+            rows.extend((Text(), Text(f"Last {len(recent)} rANS symbols", style="bold"), stream))
+        if len(rows) + 3 <= height:
+            rows.extend((Text(), Text("␠ marks a space in token text.", style="dim"),
+                         Text("rANS packs all symbols into one stream.", style="dim")))
+        return Panel(Group(*rows), title=title, border_style="cyan")
 
 
 class UnrankableText(ValueError):
@@ -293,8 +362,11 @@ class ModelRanker:
         scores = logits[candidates + [token]]
         probabilities = (scores - logits.logsumexp(dim=0)).exp().tolist()
         ordered = sorted(zip(scores.tolist(), candidates, probabilities), key=lambda row: (-row[0], row[1]))
-        rows = [(repr(self.text([index])), index, chance) for _, index, chance in ordered]
-        return repr(self.text([token])), token, rank, probabilities[-1], rows
+        def visible_token(index):
+            return repr(self.text([index])).replace(" ", "␠")
+
+        rows = [(visible_token(index), index, chance) for _, index, chance in ordered]
+        return visible_token(token), token, rank, probabilities[-1], rows
 
 
 def append_rank(stream, rank):
@@ -509,7 +581,7 @@ def lora_ranks(codec, prompt, display, adapter, tokens=None, reader=None, count=
             rank = reader.read(codec.config.vocab_size)
             token = codec.token_at_rank(logits, rank)
             result.append(token)
-        display.step(codec, logits, token, rank)
+        display.step(codec, logits, token, rank, encoding=encoding)
         history.append(token)
         pending = [token]
     return result
@@ -563,7 +635,9 @@ def encode(source, prefix, display, label="Encoding", device="auto"):
     }
     if codec.profile:
         metadata["device"] = codec.profile
-    payload = trained + entropy_ranks(ranks)
+    coded_ranks = entropy_ranks(ranks)
+    display.record_encoding(len(ranks), len(coded_ranks), len(trained))
+    payload = trained + coded_ranks
     header = json.dumps(metadata, separators=(",", ":")).encode("ascii")
     return LORA_MAGIC + header + b"\n" + payload, len(tokens), len(payload)
 
@@ -991,6 +1065,8 @@ def main():
     try:
         with Display(terminal=True) as display:
             result = run(args, display)
+        if display.rank_count:
+            print(display.encoding_summary(), file=sys.stderr)
         print(result)
     except KeyboardInterrupt:
         parser.exit(130, "ztok: interrupted\n")
