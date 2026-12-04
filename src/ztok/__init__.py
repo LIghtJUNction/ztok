@@ -7,13 +7,14 @@ from collections import Counter, OrderedDict, defaultdict, deque
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from datetime import timedelta
 from functools import lru_cache
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from importlib.metadata import version
 import json
-from math import log2
+from math import isfinite, log2
 import os
 from pathlib import Path
 import stat
+from struct import pack, unpack_from
 import sys
 from time import monotonic, strftime
 
@@ -29,10 +30,15 @@ from rich.text import Text
 
 MODEL = "Qwen/Qwen3.5-0.8B"
 REVISION = "2fc06364715b967f1860aea9cf38778875588b17"
+TINY_MODEL = "mradermacher/Tiny-LLM-GGUF"
+TINY_REVISION = "0572b4a71be82815d9d8c6f3901149db680fab79"
+TINY_FILE = "Tiny-LLM.Q3_K_S.gguf"
+TINY_SHA256 = "52908485a095920b83c96b1eebc68482abf9a74b1b0e9d3b9cd15ea73a331a86"
 MODELS_DIR = Path(__file__).resolve().parents[2] / "models"
 MAGIC = b"ZTOK-RANK-1\n"
 ADAPTIVE_MAGIC = b"ZTOK-RANK-2\n"
 EXTREME_MAGIC = b"ZTOK-EXTREME-1\n"
+LORA_MAGIC = b"ZTOK-LORA-1\n"
 RAW_MAGIC = b"ZTOK-RAW-1\n"
 FILE_MAGIC = b"ZTOK-FILE-1\n"
 CPU_THREADS = 4
@@ -48,38 +54,46 @@ RANK_TAIL = 32
 RANS_SCALE = 12
 RANS_TOTAL = 1 << RANS_SCALE
 RANS_BASE = 1 << 23
+LORA_FEATURES = 32
+LORA_CONTEXT = 512
+LORA_ROWS = {TINY_MODEL: (1, 24), MODEL: (2, 48)}
 COMPRESSED_SIGNATURES = (b"\x1f\x8b", b"PK\x03\x04", b"PK\x05\x06", b"\x28\xb5\x2f\xfd",
                          b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"\xfd7zXZ\x00", b"7z\xbc\xaf\x27\x1c", b"BZh")
 
 
-def runtime_versions():
-    return {name: version(name) for name in ("torch", "transformers", "tokenizers")}
+def runtime_versions(model=MODEL):
+    packages = ("torch", "transformers", "tokenizers", "gguf") if model == TINY_MODEL else (
+        "torch", "transformers", "tokenizers"
+    )
+    return {name: version(name) for name in packages}
 
 
-def model_directory():
+def model_directory(model=MODEL):
     from huggingface_hub import snapshot_download, try_to_load_from_cache
 
-    local = MODELS_DIR / "Qwen3.5-0.8B"
-    files = ("config.json", "tokenizer.json", "tokenizer_config.json",
-             "model.safetensors.index.json", "model.safetensors-00001-of-00001.safetensors")
+    tiny = model == TINY_MODEL
+    revision = TINY_REVISION if tiny else REVISION
+    local = MODELS_DIR / ("Tiny-LLM" if tiny else "Qwen3.5-0.8B")
+    files = (TINY_FILE,) if tiny else ("config.json", "tokenizer.json", "tokenizer_config.json",
+                                      "model.safetensors.index.json", "model.safetensors-00001-of-00001.safetensors")
     if location := os.environ.get("ZTOK_MODEL_DIR"):
         local = Path(location).expanduser()
         if all((local / name).is_file() for name in files):
             return local
-        raise FileNotFoundError(f"{local} does not contain the required {MODEL} files")
+        raise FileNotFoundError(f"{local} does not contain the required {model} files")
     if all((local / name).is_file() for name in files):
         return local
-    cached_file = try_to_load_from_cache(MODEL, files[0], revision=REVISION)
+    cached_file = try_to_load_from_cache(model, files[0], revision=revision)
     if isinstance(cached_file, str):
         cached = Path(cached_file).parent
         if all((cached / name).is_file() for name in files):
             return cached
-    print(f"Downloading {MODEL} at {REVISION}…", file=sys.stderr, flush=True)
+    print(f"Downloading {model} at {revision}…", file=sys.stderr, flush=True)
     try:
-        return Path(snapshot_download(MODEL, revision=REVISION,
-                                      allow_patterns=["*.json", "*.safetensors", "merges.txt", "LICENSE"]))
+        patterns = list(files) if tiny else ["*.json", "*.safetensors", "merges.txt", "LICENSE"]
+        return Path(snapshot_download(model, revision=revision, allow_patterns=patterns))
     except Exception as exc:
-        raise RuntimeError(f"could not fetch model {MODEL}: {exc}") from exc
+        raise RuntimeError(f"could not fetch model {model}: {exc}") from exc
 
 
 class LogStream:
@@ -228,13 +242,14 @@ class UnrankableText(ValueError):
 
 
 class ModelRanker:
-    def __init__(self, device):
+    def __init__(self, device, model):
         import torch
-        from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
+        from transformers import AutoModelForCausalLM, AutoTokenizer, Qwen3_5ForConditionalGeneration
 
         torch.set_num_threads(CPU_THREADS)
         torch.use_deterministic_algorithms(True)
         self.device = device
+        self.model_id = model
         self.profile = None
         if device == "cuda":
             torch.set_float32_matmul_precision("highest")
@@ -242,14 +257,22 @@ class ModelRanker:
                             "name": torch.cuda.get_device_name()}
         self.hardware = self.profile["name"] if self.profile else "CPU"
         self.torch = torch
-        directory = model_directory()
+        directory = model_directory(model)
         opts = {"local_files_only": True}
-        print(f"Loading Qwen3.5-0.8B on {self.hardware}…", file=sys.stderr, flush=True)
+        loader = Qwen3_5ForConditionalGeneration
+        if model == TINY_MODEL:
+            with (directory / TINY_FILE).open("rb") as source:
+                if file_digest(source, "sha256").hexdigest() != TINY_SHA256:
+                    raise ValueError("Tiny-LLM model checksum mismatch")
+            opts["gguf_file"] = TINY_FILE
+            loader = AutoModelForCausalLM
+        print(f"Loading {model} on {self.hardware}…", file=sys.stderr, flush=True)
         self.tokenizer = AutoTokenizer.from_pretrained(directory, **opts)
-        self.model = Qwen3_5ForConditionalGeneration.from_pretrained(
+        self.model = loader.from_pretrained(
             directory, dtype=torch.float32, attn_implementation="eager", **opts
         ).to(device).eval()
-        self.config = self.model.config.text_config
+        config = self.model.config
+        self.config = config.text_config if model == MODEL else config
         self.common_tokens = min(COMMON_TOKENS, self.config.vocab_size // 4)
         self.cache = None
 
@@ -295,6 +318,15 @@ class ModelRanker:
             self.cache = output.past_key_values
             if weights is not None:
                 return self.torch.nn.functional.linear(output.last_hidden_state[0, -1], weights)
+
+    def hidden(self, tokens):
+        with self.torch.inference_mode():
+            output = self.model.model(
+                input_ids=self.torch.tensor([tokens], dtype=self.torch.long, device=self.device),
+                past_key_values=self.cache, use_cache=True,
+            )
+            self.cache = output.past_key_values
+            return output.last_hidden_state[0]
 
     def rank(self, logits, token):
         score = logits[token]
@@ -465,6 +497,129 @@ def read_adapter(data, vocab_size):
             raise ValueError("duplicate trained context")
         hints[context] = token
     return hints
+
+
+def lora_features(hidden):
+    stride = max(1, hidden.shape[-1] // LORA_FEATURES)
+    return hidden[..., ::stride][..., :LORA_FEATURES].contiguous()
+
+
+class OutputLoRA:
+    def __init__(self, codec, ids, a, b):
+        self.codec = codec
+        self.ids = codec.torch.tensor(ids, dtype=codec.torch.long, device=codec.device)
+        self.a, self.b = a, b
+
+    def logits(self, hidden):
+        torch = self.codec.torch
+        with torch.inference_mode():
+            scores = self.codec.model.lm_head(hidden)
+            adjustment = (lora_features(hidden) @ self.a.T) @ self.b.T
+            scores[self.ids] = scores[self.ids] + adjustment
+            return scores
+
+
+def read_lora(codec, data):
+    torch = codec.torch
+    rank, maximum = LORA_ROWS[codec.model_id]
+    rows, offset = read_rank(data, 0, maximum + 1)
+    if rows == 0:
+        raise ValueError("empty LoRA adapter")
+    ids = []
+    for _ in range(rows):
+        token, offset = read_rank(data, offset, codec.config.vocab_size)
+        if ids and token <= ids[-1]:
+            raise ValueError("invalid LoRA token order")
+        ids.append(token)
+    split = offset + 8 + rank * LORA_FEATURES
+    if split + rows * rank != len(data):
+        raise ValueError("invalid LoRA size")
+    a_scale, b_scale = unpack_from("<ff", data, offset)
+    if not all(isfinite(scale) and scale > 0 for scale in (a_scale, b_scale)):
+        raise ValueError("invalid LoRA scale")
+    a = torch.frombuffer(bytearray(data[offset + 8:split]), dtype=torch.int8).reshape(rank, LORA_FEATURES)
+    b = torch.frombuffer(bytearray(data[split:]), dtype=torch.int8).reshape(rows, rank)
+    return OutputLoRA(codec, ids, a.to(codec.device, torch.float32) * a_scale,
+                      b.to(codec.device, torch.float32) * b_scale)
+
+
+def train_lora(codec, prompt, tokens, display):
+    torch = codec.torch
+    rank, maximum = LORA_ROWS[codec.model_id]
+    ids = sorted(token for token, _ in Counter(tokens).most_common(maximum))
+    selected = torch.tensor(ids, device=codec.device)
+    features, bases, outside, originals = [], [], [], []
+    training_tokens = []
+    windows = (len(tokens) + LORA_CONTEXT - 1) // LORA_CONTEXT
+    limit = min(windows, 2 if codec.model_id == TINY_MODEL else 4)
+    display.start(f"Training rank-{rank} output LoRA")
+    for sample in range(limit):
+        start = sample * (windows - 1) // max(1, limit - 1) * LORA_CONTEXT
+        block = tokens[start:start + LORA_CONTEXT]
+        training_tokens.extend(block)
+        codec.cache = None
+        recent = tokens[max(0, start - RESUME_CONTEXT):start]
+        context = (prompt + recent)[-RESUME_CONTEXT:] if start < RESUME_CONTEXT else recent
+        hidden = codec.hidden(context + block[:-1])[len(context) - 1:]
+        lookup = torch.tensor(block, device=codec.device)
+        with torch.no_grad():
+            features.append(lora_features(hidden))
+            for left in range(0, len(block), 64):
+                scores = codec.model.lm_head(hidden[left:left + 64])
+                originals.append(scores.gather(1, lookup[left:left + 64, None]).flatten())
+                bases.append(scores[:, selected])
+                scores[:, selected] = -torch.inf
+                outside.append(scores.logsumexp(dim=1))
+    x, base, rest, targets = map(torch.cat, (features, bases, outside, originals))
+    positions = {token: index for index, token in enumerate(ids)}
+    columns = torch.tensor([positions.get(token, 0) for token in training_tokens], device=codec.device)[:, None]
+    hit = torch.tensor([token in positions for token in training_tokens], device=codec.device)
+    a = (0.05 * torch.eye(LORA_FEATURES, device=codec.device)[:rank]).requires_grad_()
+    b = torch.zeros((len(ids), rank), device=codec.device, requires_grad=True)
+    optimizer = torch.optim.AdamW([a, b], lr=0.035)
+    original_loss = (torch.logaddexp(base.logsumexp(dim=1), rest) - targets).mean().item()
+    for _ in range(12 if codec.model_id == TINY_MODEL else 24):
+        optimizer.zero_grad()
+        delta = (x @ a.T) @ b.T
+        normalizer = torch.logaddexp((base + delta).logsumexp(dim=1), rest)
+        loss = (normalizer - targets - delta.gather(1, columns).flatten() * hit).mean()
+        loss.backward()
+        optimizer.step()
+    display.log(f"LoRA training loss {original_loss:.3f} → {loss.item():.3f} nats/token")
+    data = bytearray()
+    append_rank(data, len(ids))
+    for token in ids:
+        append_rank(data, token)
+    factors = [matrix.detach() for matrix in (a, b)]
+    scales = [max(matrix.abs().max().item() / 127, 1e-8) for matrix in factors]
+    data.extend(pack("<ff", *scales))
+    for matrix, scale in zip(factors, scales):
+        data.extend((matrix / scale).round().clamp(-127, 127).to(torch.int8).cpu().numpy().tobytes())
+    return bytes(data)
+
+
+def lora_ranks(codec, prompt, display, adapter, tokens=None, reader=None, count=None):
+    history = deque(prompt, maxlen=RESUME_CONTEXT)
+    pending = list(history)
+    result = []
+    encoding = reader is None
+    for position in range(len(tokens) if encoding else count):
+        if position % LORA_CONTEXT == 0:
+            codec.cache = None
+            pending = list(history)
+        logits = adapter.logits(codec.hidden(pending)[-1])
+        if encoding:
+            token = tokens[position]
+            rank = codec.rank(logits, token)
+            result.append(rank)
+        else:
+            rank = reader.read(codec.config.vocab_size)
+            token = codec.token_at_rank(logits, rank)
+            result.append(token)
+        display.step(codec, logits, token, rank)
+        history.append(token)
+        pending = [token]
+    return result
 
 
 def fit_adapter(hints, observations):
@@ -687,50 +842,62 @@ def device_for(request):
 
 
 @lru_cache(maxsize=1)
-def ranker(device):
-    return ModelRanker(device)
+def ranker(device, model=MODEL):
+    return ModelRanker(device, model)
 
 
-def encode(source, prefix, display, label="Encoding", device="auto", mode="default", score=None):
+def encode(source, prefix, display, label="Encoding", device="auto", mode="default", score=None, level=2):
     text = source.decode("utf-8")
     if not text.startswith(prefix):
         raise ValueError("the input must start with the specified prefix")
     if not prefix and looks_random(source):
         display.log(f"{label}: skipping the model for high-entropy UTF-8")
         return RAW_MAGIC + sha256(source).hexdigest().encode("ascii") + b"\n" + source, 0, len(source)
-    codec = ranker(device_for(device))
+    model = TINY_MODEL if level == 1 else MODEL
+    codec = ranker(device_for(device), model)
     suffix = text[len(prefix):]
     tokens = codec.tokens(suffix)
     if codec.text(tokens) != suffix:
         raise UnrankableText("the tokenizer cannot round-trip this input exactly")
 
-    next_input = codec.start(prefix, len(tokens))
     metadata = {
-        "model": MODEL,
-        "revision": REVISION,
-        "runtime": runtime_versions(),
+        "model": model,
+        "revision": TINY_REVISION if model == TINY_MODEL else REVISION,
+        "runtime": runtime_versions(model),
         "prefix": prefix,
         "tokens": len(tokens),
         "sha256": sha256(source).hexdigest(),
     }
     if codec.profile:
         metadata["device"] = codec.profile
-    display.start(label, len(tokens), codec.hardware)
-
     def frame(magic, payload, **extra):
         header = json.dumps(metadata | extra, separators=(",", ":")).encode("ascii")
         return magic + header + b"\n" + payload, len(tokens), len(payload)
 
+    if level != 2:
+        if not tokens:
+            return RAW_MAGIC + sha256(source).hexdigest().encode("ascii") + b"\n" + source, 0, len(source)
+        prompt = (codec.tokens(prefix) or [codec.config.eos_token_id])[-RESUME_CONTEXT:]
+        trained = train_lora(codec, prompt, tokens, display)
+        display.log(f"Stored output LoRA: {len(trained)} B")
+        display.start(label, len(tokens), codec.hardware)
+        ranks = lora_ranks(codec, prompt, display, read_lora(codec, trained), tokens=tokens)
+        return frame(LORA_MAGIC, trained + entropy_ranks(ranks), adapter_bytes=len(trained), level=level)
+
+    next_input = codec.start(prefix, len(tokens))
+    display.start(label, len(tokens), codec.hardware)
     if mode != "adaptive":
         magic = MAGIC
         payload = bytearray()
         hints = propose_adapter(next_input, tokens) if mode == "extreme" else {}
         history = deque(next_input[-2:], maxlen=2)
         observations = []
+        plain_ranks = []
         for token in tokens:
             logits = codec.logits(next_input)
             rank = codec.rank(logits, token)
             append_rank(payload, rank)
+            plain_ranks.append(rank)
             if mode == "extreme":
                 context = tuple(history)
                 hint = hints.get(context)
@@ -745,11 +912,11 @@ def encode(source, prefix, display, label="Encoding", device="auto", mode="defau
             display.step(codec, logits, token, rank)
             next_input = [token]
         ordinary = frame(magic, payload)
-        if mode != "extreme":
+        if mode == "full":
             return ordinary
-        learned = fit_adapter(hints, observations)
+        learned = fit_adapter(hints, observations) if mode == "extreme" else {}
         adapter = write_adapter(learned)
-        baseline = entropy_ranks([rank for _, rank, _ in observations])
+        baseline = entropy_ranks(plain_ranks)
         candidates = [ordinary, frame(EXTREME_MAGIC, baseline, adapter_bytes=0)]
         if adapter:
             adapted = entropy_ranks([adjusted if context in learned else rank
@@ -760,7 +927,8 @@ def encode(source, prefix, display, label="Encoding", device="auto", mode="defau
             score = lambda data: len(compressor.compress(data))
         selected = min(candidates, key=lambda item: score(item[0]))
         adapter_kept = len(adapter) if len(candidates) == 3 and selected is candidates[-1] else 0
-        display.log(f"Extreme: tested a {len(adapter)} B trained adapter; kept {adapter_kept} B")
+        if mode == "extreme":
+            display.log(f"Extreme: tested a {len(adapter)} B trained adapter, kept {adapter_kept} B")
         return selected
     else:
         magic = ADAPTIVE_MAGIC
@@ -782,6 +950,8 @@ def decode(inner, display, label="Decoding"):
         magic = ADAPTIVE_MAGIC
     elif inner.startswith(EXTREME_MAGIC):
         magic = EXTREME_MAGIC
+    elif inner.startswith(LORA_MAGIC):
+        magic = LORA_MAGIC
     elif inner.startswith(MAGIC):
         magic = MAGIC
     else:
@@ -809,31 +979,47 @@ def decode(inner, display, label="Decoding"):
         ):
             raise ValueError("invalid prediction block lengths")
         ranks = ranks[block_count:]
-    elif magic == EXTREME_MAGIC:
+    elif magic in (EXTREME_MAGIC, LORA_MAGIC):
         adapter_size = metadata.get("adapter_bytes")
-        if type(adapter_size) is not int or not 0 <= adapter_size <= min(ADAPTER_BUDGET, len(ranks)):
+        max_adapter = 512 if magic == LORA_MAGIC else ADAPTER_BUDGET
+        if type(adapter_size) is not int or not 0 <= adapter_size <= min(max_adapter, len(ranks)):
             raise ValueError("invalid trained adapter size")
     elif count > len(ranks):
         raise ValueError("invalid token count")
     if not isinstance(digest, str) or len(digest) != 64:
         raise ValueError("invalid original text checksum")
     model = metadata.get("model")
-    if model != MODEL or metadata.get("revision") != REVISION:
+    if model == MODEL:
+        revision = REVISION
+    elif model == TINY_MODEL and magic == LORA_MAGIC:
+        revision = TINY_REVISION
+    else:
+        raise ValueError("unsupported model")
+    if metadata.get("revision") != revision:
         raise ValueError("unsupported model revision")
-    if metadata.get("runtime") != runtime_versions():
+    if magic == LORA_MAGIC and metadata.get("level") != (1 if model == TINY_MODEL else 3):
+        raise ValueError("invalid LoRA level")
+    if metadata.get("runtime") != runtime_versions(model):
         raise ValueError(f"decoding requires the encoder's runtime versions: {metadata.get('runtime')}")
 
     profile = metadata.get("device")
     if profile is not None and (not isinstance(profile, dict) or profile.get("type") != "cuda"):
         raise ValueError("unsupported inference device in the archive")
-    codec = ranker(device_for("cuda" if profile else "cpu"))
+    codec = ranker(device_for("cuda" if profile else "cpu"), model)
     if profile != codec.profile:
         raise ValueError(f"decoding requires the encoder's device profile: {profile}")
-    next_input = codec.start(prefix, count)
     display.start(label, count, codec.hardware)
-    if magic == ADAPTIVE_MAGIC:
+    if magic == LORA_MAGIC:
+        trained = read_lora(codec, ranks[:adapter_size])
+        reader = RankEntropyReader(ranks[adapter_size:])
+        prompt = (codec.tokens(prefix) or [codec.config.eos_token_id])[-RESUME_CONTEXT:]
+        tokens = lora_ranks(codec, prompt, display, trained, reader=reader, count=count)
+        reader.check_end()
+    elif magic == ADAPTIVE_MAGIC:
+        next_input = codec.start(prefix, count)
         tokens = decode_adaptive(codec, next_input, count, active_counts, ranks[:split], ranks[split:], display)
     else:
+        next_input = codec.start(prefix, count)
         tokens = []
         offset = 0
         entropy = None
@@ -894,7 +1080,7 @@ def zstd_compressor():
     return zstandard.ZstdCompressor(level=3, write_checksum=True)
 
 
-def pack_file(source, prefix, display, device, mode):
+def pack_file(source, prefix, display, device, mode, level, keep_model=False):
     if source.is_dir():
         raise ValueError("ztok compresses one file. Use tar to archive a directory first.")
     info = source.stat()
@@ -915,7 +1101,7 @@ def pack_file(source, prefix, display, device, mode):
         return compress(data, False)
     try:
         ranked, _, _ = encode(data, prefix, display, f"Encoding {name!r}", device, mode,
-                              score=lambda candidate: len(compress(candidate, True)))
+                              score=lambda candidate: len(compress(candidate, True)), level=level)
     except (UnicodeDecodeError, UnrankableText) as exc:
         if prefix:
             raise
@@ -924,7 +1110,7 @@ def pack_file(source, prefix, display, device, mode):
     plain = compress(data, False)
     if not ranked.startswith(RAW_MAGIC):
         compressed = compress(ranked, True)
-        if prefix or len(compressed) < len(plain):
+        if prefix or keep_model or len(compressed) < len(plain):
             return compressed
         display.log(f"Storing original bytes for {name!r}: model stream did not reduce archive size")
     return plain
@@ -988,7 +1174,7 @@ def run(args, display):
         check_destination(args.output)
     if args.mode == "compress":
         display.start(f"Reading {str(args.input)!r}")
-        result = pack_file(args.input, args.prefix, display, args.device, args.strategy)
+        result = pack_file(args.input, args.prefix, display, args.device, args.strategy, args.level, args.keep_model)
         write_file(args.output, result)
         return f"{args.output} ({len(result)} B)"
     if args.mode == "decompress":
@@ -1001,7 +1187,7 @@ def run(args, display):
     data = args.input.read_bytes()
     if args.mode == "encode":
         result, count, payload_bytes = encode(data, args.prefix, display, device=args.device,
-                                              mode=args.strategy)
+                                              mode=args.strategy, level=args.level)
         display.log(f"input={len(data)} B, tokens={count}, payload={payload_bytes} B")
     else:
         result = decode(data, display)
@@ -1030,16 +1216,23 @@ def main():
             command.add_argument("--prefix", default="", help="exact opening text to seed the model")
             command.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto",
                                  help="inference device (default: CUDA when available)")
+            command.add_argument("--level", "-l", type=int, choices=(1, 2, 3), default=2,
+                                 help="1: Tiny-LLM + LoRA; 2: Qwen3.5 (default); 3: Qwen3.5 + LoRA")
+            if mode == "compress":
+                command.add_argument("--keep-model", action="store_true",
+                                     help="keep the model stream even if it is larger than the direct zstd stream")
             strategy = command.add_mutually_exclusive_group()
             command.set_defaults(strategy="default")
-            strategy.add_argument("--full-vocab", dest="strategy", action="store_const", const="default",
-                                  help="use ordinary full-vocabulary ranking (default)")
+            strategy.add_argument("--full-vocab", dest="strategy", action="store_const", const="full",
+                                  help="use full-vocabulary ranks with variable-length integers")
             strategy.add_argument("--adaptive", dest="strategy", action="store_const", const="adaptive",
                                   help="use an adaptive shortlist with block-level prediction skips")
             strategy.add_argument("--extreme", dest="strategy", action="store_const", const="extreme",
                                   help="try entropy-coded ranks and a trained per-file adapter")
 
     args = parser.parse_args()
+    if getattr(args, "level", 2) != 2 and args.strategy != "default":
+        parser.error("--full-vocab, --adaptive and --extreme only apply to level 2")
     try:
         with Display(terminal=True) as display:
             result = run(args, display)
