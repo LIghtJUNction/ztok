@@ -4,7 +4,7 @@
 
 ```sh
 uv venv
-uv pip install --torch-backend=cpu -r requirements.txt
+uv pip install --torch-backend=auto -r requirements.txt
 source .venv/bin/activate
 
 ./tokz compress input.txt notes.tokz
@@ -26,4 +26,6 @@ zstd -dc input.qrank.zst > decoded.qrank
 ./tokz decode decoded.qrank restored.txt
 ```
 
-原型在内存中处理归档。模型使用 CPU 和 FP32 推理，压缩和解压使用相同的机器和依赖版本。每次推理排序后才处理下一个 token，短文本也可能因文件头而变大。
+原型在内存中处理归档。压缩默认优先用 CUDA GPU，PyTorch 没有可用的 CUDA 时用 CPU。可以用 `--device cpu` 指定 CPU，或用 `--device cuda` 要求 CUDA。模型使用 FP32 推理，解压会按归档里的设备和依赖版本还原。早期归档使用 CPU。
+
+交互式终端会在顶部滚动显示日志，中间显示当前 token 的预测概率、实际 token 和从零开始的排名，底部显示进度、速度和预计剩余时间。重定向日志时改用逐行进度。可以用 Ctrl+C 中断。短文本可能因文件头而变大。

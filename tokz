@@ -2,6 +2,9 @@
 """Compress files and directories using Qwen token ranks and zstd."""
 
 import argparse
+from collections import deque
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from datetime import timedelta
 from functools import lru_cache
 from hashlib import sha256
 from importlib.metadata import version
@@ -13,6 +16,21 @@ import posixpath
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
+from time import monotonic, strftime
+
+
+if __name__ == "__main__" and sys.prefix == sys.base_prefix:
+    local_python = Path(__file__).resolve().parent / ".venv" / "bin" / "python"
+    if local_python.is_file():
+        os.execv(local_python, [str(local_python), *sys.argv])
+
+from rich.console import Console, Group
+from rich.layout import Layout
+from rich.live import Live
+from rich.panel import Panel
+from rich.progress_bar import ProgressBar
+from rich.text import Text
+
 
 
 MODEL = "Qwen/Qwen3.5-0.8B"
@@ -28,12 +46,146 @@ def runtime_versions():
     return {name: version(name) for name in ("torch", "transformers", "tokenizers")}
 
 
+class LogStream:
+    def __init__(self, display):
+        self.display = display
+        self.pending = ""
+        self.encoding = "utf-8"
+
+    def write(self, text):
+        *lines, self.pending = (self.pending + text).replace("\r", "\n").split("\n")
+        for line in lines:
+            if line.strip():
+                self.display.log(line)
+        return len(text)
+
+    def flush(self):
+        pass
+
+    def isatty(self):
+        return False
+
+
+class Display:
+    def __init__(self, terminal=False):
+        self.console = Console(file=sys.stderr)
+        self.dashboard = terminal and self.console.is_terminal and not self.console.is_dumb_terminal
+        self.logs = deque(maxlen=100)
+        self.label = "Starting"
+        self.backend = None
+        self.total = self.done = 0
+        self.started = self.last_token = self.last_refresh = monotonic()
+        self.prediction = None
+        self.stack = ExitStack()
+
+    def __enter__(self):
+        if self.dashboard:
+            self.live = self.stack.enter_context(Live(
+                get_renderable=self.render, console=self.console, screen=True, refresh_per_second=2,
+                redirect_stdout=False, redirect_stderr=False,
+            ))
+            stream = LogStream(self)
+            self.stack.enter_context(redirect_stdout(stream))
+            self.stack.enter_context(redirect_stderr(stream))
+        return self
+
+    def __exit__(self, *exc):
+        return self.stack.__exit__(*exc)
+
+    def log(self, message):
+        if self.dashboard:
+            self.logs.append(f"{strftime('%H:%M:%S')}  {message}")
+            self.refresh()
+        else:
+            print(message, file=sys.stderr, flush=True)
+
+    def start(self, label, total=0, backend=None):
+        self.label = label
+        self.backend = backend
+        self.total = total
+        self.done = 0
+        self.prediction = None
+        self.started = self.last_token = self.last_refresh = monotonic()
+        self.log(f"{label}: 0/{total} tokens" if total else label)
+
+    def step(self, codec, logits, token, rank):
+        self.done += 1
+        now = monotonic()
+        self.last_token = now
+        if now - self.last_refresh < (0.2 if self.dashboard else 1) and self.done < self.total:
+            return
+        self.last_refresh = now
+        if self.dashboard:
+            self.prediction = codec.preview(logits, token, rank)
+            actual, _, actual_rank, _, candidates = self.prediction
+            self.logs.append(f"{strftime('%H:%M:%S')}  {self.done:>6}  "
+                             f"predict {candidates[0][0]} → {actual} (rank {actual_rank})")
+            self.refresh()
+        else:
+            self.log(f"{self.activity()}  {self.status()}")
+
+    def activity(self):
+        return f"{self.label}  ·  {self.backend}" if self.backend else self.label
+
+    def status(self):
+        total, done = self.total, self.done
+        if not total:
+            return ""
+        text = f"{done}/{total} tokens"
+        now = monotonic()
+        if done:
+            rate = done / max(now - self.started, 0.001)
+            eta = timedelta(seconds=round(max(0, total - done) / rate))
+            text += f"  {rate:.1f} tok/s  ETA {eta}"
+        waiting = now - self.last_token
+        if done < total and waiting >= 2:
+            text += f"  ·  waiting {waiting:.0f}s for next token"
+        return text
+
+    def refresh(self):
+        self.live.refresh()
+
+    def render(self):
+        height = self.console.size.height
+        preview_height = min(10, height - 7) if height >= 15 else 0
+        layout = Layout()
+        visible = list(self.logs.copy())[-max(1, height - preview_height - 5):]
+        log = Panel(Group(*(Text(line, no_wrap=True, overflow="ellipsis") for line in visible)),
+                    title="tokz · Live log")
+        sections = [Layout(log)]
+        if preview_height:
+            panel = Panel(self.render_prediction(preview_height - 3), title="Next-token probabilities")
+            sections.append(Layout(panel, size=preview_height))
+        footer = Group(Text(self.activity(), style="bold", no_wrap=True, overflow="ellipsis"),
+                       Text(self.status(), no_wrap=True, overflow="ellipsis"),
+                       ProgressBar(total=self.total or 1, completed=self.done))
+        sections.append(Layout(footer, size=3))
+        layout.split_column(*sections)
+        return layout
+
+    def render_prediction(self, limit):
+        if self.prediction is None:
+            return Text("Waiting for model predictions…", style="dim")
+        actual, token, rank, probability, candidates = self.prediction
+        lines = [Text(f"Actual {actual}  ·  token ID {token}  ·  rank {rank} (0-based)  ·  {probability:.2%}",
+                      style="bold cyan", no_wrap=True, overflow="ellipsis")]
+        for index, (value, candidate, chance) in enumerate(candidates[:limit]):
+            bar = "━" * min(18, max(1, round(chance * 18))) if chance else ""
+            line = Text(f"{index:>2}  {chance:>7.2%}  ")
+            line.append(f"{bar:18}  ", style="green")
+            line.append(f"{value}  ·  token ID {candidate}")
+            line.no_wrap = True
+            line.overflow = "ellipsis"
+            lines.append(line)
+        return Group(*lines)
+
+
 class UnrankableText(ValueError):
     pass
 
 
 class QwenRanker:
-    def __init__(self):
+    def __init__(self, device):
         if not MODEL_DIR.is_dir():
             raise FileNotFoundError(f"local model directory missing: {MODEL_DIR}")
 
@@ -42,11 +194,19 @@ class QwenRanker:
 
         torch.set_num_threads(CPU_THREADS)
         torch.use_deterministic_algorithms(True)
+        self.device = device
+        self.profile = None
+        if device == "cuda":
+            torch.set_float32_matmul_precision("highest")
+            self.profile = {"type": "cuda", "cuda": torch.version.cuda,
+                            "name": torch.cuda.get_device_name()}
+        self.hardware = self.profile["name"] if self.profile else "CPU"
+        print(f"Loading Qwen3.5-0.8B on {self.hardware}…", file=sys.stderr, flush=True)
         self.torch = torch
         self.tokenizer = AutoTokenizer.from_pretrained(MODEL_DIR, local_files_only=True)
         self.model = Qwen3_5ForConditionalGeneration.from_pretrained(
             MODEL_DIR, local_files_only=True, dtype=torch.float32, attn_implementation="eager"
-        ).eval()
+        ).to(device).eval()
         self.config = self.model.config.text_config
         self.cache = None
 
@@ -65,17 +225,49 @@ class QwenRanker:
             raise UnrankableText("prefix and suffix exceed the model's context length")
         return prompt
 
-    def order(self, tokens):
+    def logits(self, tokens):
         with self.torch.inference_mode():
             output = self.model(
-                input_ids=self.torch.tensor([tokens], dtype=self.torch.long),
+                input_ids=self.torch.tensor([tokens], dtype=self.torch.long, device=self.device),
                 past_key_values=self.cache,
                 use_cache=True,
                 logits_to_keep=1,
             )
             self.cache = output.past_key_values
-            # Softmax preserves order. Stable sort breaks exact ties by token ID.
-            return output.logits[0, -1].argsort(descending=True, stable=True)
+            return output.logits[0, -1]
+
+    def rank(self, logits, token):
+        score = logits[token]
+        # Softmax preserves order. Equal scores use ascending token IDs.
+        above = (logits > score).count_nonzero()
+        tied_before = (logits[:token] == score).count_nonzero()
+        return (above + tied_before).item()
+
+    def token_at_rank(self, logits, rank):
+        if rank == 0:
+            return logits.argmax().item()
+        if rank < 128:
+            score = logits.topk(rank + 1, sorted=False).values.min()
+        elif logits.is_cuda:
+            if rank < logits.numel() // 2:
+                score = logits.topk(rank + 1, sorted=False).values.min()
+            else:
+                score = logits.topk(logits.numel() - rank, largest=False, sorted=False).values.max()
+        else:
+            score = logits.kthvalue(logits.numel() - rank).values
+        above = (logits > score).count_nonzero().item()
+        return (logits == score).nonzero()[rank - above, 0].item()
+
+    def preview(self, logits, token, rank):
+        cutoff = logits.topk(5, sorted=False).values.min()
+        above = (logits > cutoff).nonzero().flatten()
+        ties = (logits == cutoff).nonzero().flatten()[:5 - above.numel()]
+        candidates = above.tolist() + ties.tolist()
+        scores = logits[candidates + [token]]
+        probabilities = (scores - logits.logsumexp(dim=0)).exp().tolist()
+        ordered = sorted(zip(scores.tolist(), candidates, probabilities), key=lambda row: (-row[0], row[1]))
+        rows = [(repr(self.text([index])), index, chance) for _, index, chance in ordered]
+        return repr(self.text([token])), token, rank, probabilities[-1], rows
 
 
 def append_rank(stream, rank):
@@ -100,16 +292,29 @@ def read_rank(stream, offset, vocab_size):
     raise ValueError("invalid token rank")
 
 
+def device_for(request):
+    if request == "cpu":
+        return "cpu"
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    import torch
+
+    if torch.cuda.is_available():
+        return "cuda"
+    if request == "cuda":
+        raise ValueError("this operation requires CUDA-enabled PyTorch and an available NVIDIA GPU")
+    return "cpu"
+
+
 @lru_cache(maxsize=1)
-def ranker():
-    return QwenRanker()
+def ranker(device):
+    return QwenRanker(device)
 
 
-def encode(source, prefix):
+def encode(source, prefix, display, label="Encoding", device="auto"):
     text = source.decode("utf-8")
     if not text.startswith(prefix):
         raise ValueError("the input must start with the specified prefix")
-    codec = ranker()
+    codec = ranker(device_for(device))
     suffix = text[len(prefix):]
     tokens = codec.tokens(suffix)
     if codec.text(tokens) != suffix:
@@ -117,10 +322,12 @@ def encode(source, prefix):
 
     next_input = codec.start(prefix, len(tokens))
     ranks = bytearray()
+    display.start(label, len(tokens), codec.hardware)
     for token in tokens:
-        order = codec.order(next_input)
-        rank = (order == token).nonzero()[0, 0].item()
+        logits = codec.logits(next_input)
+        rank = codec.rank(logits, token)
         append_rank(ranks, rank)
+        display.step(codec, logits, token, rank)
         next_input = [token]
 
     metadata = {
@@ -131,11 +338,13 @@ def encode(source, prefix):
         "tokens": len(tokens),
         "sha256": sha256(source).hexdigest(),
     }
+    if codec.profile:
+        metadata["device"] = codec.profile
     header = json.dumps(metadata, separators=(",", ":")).encode("ascii")
     return MAGIC + header + b"\n" + ranks, len(tokens), len(ranks)
 
 
-def decode(inner):
+def decode(inner, display, label="Decoding"):
     if not inner.startswith(MAGIC):
         raise ValueError("unrecognized Qwen rank stream format")
     header, separator, ranks = inner[len(MAGIC):].partition(b"\n")
@@ -156,13 +365,21 @@ def decode(inner):
     if metadata.get("runtime") != runtime_versions():
         raise ValueError(f"decoding requires the encoder's runtime versions: {metadata.get('runtime')}")
 
-    codec = ranker()
+    profile = metadata.get("device")
+    if profile is not None and (not isinstance(profile, dict) or profile.get("type") != "cuda"):
+        raise ValueError("unsupported inference device in the archive")
+    codec = ranker(device_for("cuda" if profile else "cpu"))
+    if profile != codec.profile:
+        raise ValueError(f"decoding requires the encoder's device profile: {profile}")
     next_input = codec.start(prefix, count)
     tokens = []
     offset = 0
+    display.start(label, count, codec.hardware)
     for _ in range(count):
         rank, offset = read_rank(ranks, offset, codec.config.vocab_size)
-        token = codec.order(next_input)[rank].item()
+        logits = codec.logits(next_input)
+        token = codec.token_at_rank(logits, rank)
+        display.step(codec, logits, token, rank)
         tokens.append(token)
         next_input = [token]
     if offset != len(ranks):
@@ -184,7 +401,7 @@ def check_link(entry, root):
         raise ValueError(f"link points outside the archived directory: {entry.name}")
 
 
-def add_entry(archive, source, name, prefix=""):
+def add_entry(archive, source, name, display, device, prefix=""):
     entry = archive.gettarinfo(str(source), name)
     if entry is None or not (entry.isfile() or entry.isdir() or entry.issym() or entry.islnk()):
         raise ValueError(f"unsupported file type: {source}")
@@ -193,7 +410,7 @@ def add_entry(archive, source, name, prefix=""):
         data = source.read_bytes()
         if data or prefix:
             try:
-                data, _, _ = encode(data, prefix)
+                data, _, _ = encode(data, prefix, display, f"Encoding {name!r}", device)
                 entry.pax_headers[RANKED] = "1"
             except (UnicodeDecodeError, UnrankableText):
                 if prefix:
@@ -204,10 +421,10 @@ def add_entry(archive, source, name, prefix=""):
         archive.addfile(entry)
     if entry.isdir():
         for child in sorted(source.iterdir()):
-            add_entry(archive, child, f"{name}/{child.name}")
+            add_entry(archive, child, f"{name}/{child.name}", display, device)
 
 
-def pack(source, prefix):
+def pack(source, prefix, display, device):
     if source.is_symlink() or not (source.is_file() or source.is_dir()):
         raise ValueError(f"input must be a regular file or directory: {source}")
     if prefix and source.is_dir():
@@ -218,7 +435,7 @@ def pack(source, prefix):
         raise ValueError("input directory needs a name")
     buffer = BytesIO()
     with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as archive:
-        add_entry(archive, source, name, prefix)
+        add_entry(archive, source, name, display, device, prefix)
     return ARCHIVE_MAGIC + buffer.getvalue()
 
 
@@ -232,12 +449,12 @@ def write_file(path, content):
         try:
             output.write(content)
             output.flush()
-        except OSError:
+        except (OSError, KeyboardInterrupt):
             path.unlink()
             raise
 
 
-def unpack(inner, output, directory):
+def unpack(inner, output, directory, display):
     restored = BytesIO()
     root = None
     members = {}
@@ -267,7 +484,7 @@ def unpack(inner, output, directory):
             if RANKED in entry.pax_headers:
                 if payload is None or entry.pax_headers[RANKED] != "1":
                     raise ValueError(f"invalid rank encoding: {entry.name}")
-                text = decode(payload.read())
+                text = decode(payload.read(), display, f"Decoding {entry.name!r}")
                 entry.size = len(text)
                 entry.pax_headers.pop(RANKED)
                 entry.pax_headers.pop("size", None)
@@ -278,6 +495,7 @@ def unpack(inner, output, directory):
 
     if directory is not None:
         directory.mkdir(parents=True, exist_ok=True)
+    display.start("Restoring files")
     restored.seek(0)
     with TemporaryDirectory(dir=destination.parent) as scratch:
         with tarfile.open(fileobj=restored, mode="r:", errorlevel=2) as decoded:
@@ -292,8 +510,9 @@ def unpack(inner, output, directory):
             destination.mkdir()
             try:
                 extracted.rename(destination)
-            except OSError:
-                destination.rmdir()
+            except (OSError, KeyboardInterrupt):
+                if extracted.exists():
+                    destination.rmdir()
                 raise
         else:
             os.link(extracted, destination)
@@ -311,6 +530,44 @@ def unzip_frame(data):
     if not frame.eof or frame.unused_data:
         raise ValueError("expected one complete zstd frame")
     return inner
+
+
+def run(args, display):
+    if args.output is not None:
+        if args.mode == "decompress" and args.dir is not None:
+            raise ValueError("choose an output path or --dir")
+        check_destination(args.output)
+    if args.mode == "compress":
+        import zstandard
+
+        display.start(f"Reading {str(args.input)!r}")
+        inner = pack(args.input, args.prefix, display, args.device)
+        display.start("Compressing the inner archive with zstd")
+        result = zstandard.ZstdCompressor(level=3, write_checksum=True).compress(inner)
+        write_file(args.output, result)
+        return f"{args.output} ({len(result)} B)"
+    if args.mode == "decompress":
+        display.start("Removing the zstd layer")
+        inner = unzip_frame(args.input.read_bytes())
+        directory = args.dir or Path.cwd()
+        if inner.startswith(ARCHIVE_MAGIC):
+            return unpack(inner, args.output, directory if args.output is None else None, display)
+        name = args.input.name.removesuffix(".zst").removesuffix(".qrank")
+        destination = args.output or (directory / name)
+        check_destination(destination)
+        result = decode(inner, display)
+        if args.dir is not None:
+            directory.mkdir(parents=True, exist_ok=True)
+        write_file(destination, result)
+        return destination
+    data = args.input.read_bytes()
+    if args.mode == "encode":
+        result, count, rank_bytes = encode(data, args.prefix, display, device=args.device)
+        display.log(f"input={len(data)} B, tokens={count}, ranks={rank_bytes} B")
+    else:
+        result = decode(data, display)
+    write_file(args.output, result)
+    return f"{args.output} ({len(result)} B)"
 
 
 def main():
@@ -332,43 +589,16 @@ def main():
             command.add_argument("output", type=Path)
         if mode in ("encode", "compress"):
             command.add_argument("--prefix", default="", help="exact opening text to seed the model")
+            command.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto",
+                                 help="inference device (default: CUDA when available)")
 
     args = parser.parse_args()
     try:
-        if args.output is not None:
-            if args.mode == "decompress" and args.dir is not None:
-                raise ValueError("choose an output path or --dir")
-            check_destination(args.output)
-        if args.mode == "compress":
-            import zstandard
-
-            inner = pack(args.input, args.prefix)
-            result = zstandard.ZstdCompressor(level=3, write_checksum=True).compress(inner)
-            write_file(args.output, result)
-            print(f"{args.output} ({len(result)} B)")
-        elif args.mode == "decompress":
-            inner = unzip_frame(args.input.read_bytes())
-            directory = args.dir or Path.cwd()
-            if inner.startswith(ARCHIVE_MAGIC):
-                destination = unpack(inner, args.output, directory if args.output is None else None)
-            else:
-                name = args.input.name.removesuffix(".zst").removesuffix(".qrank")
-                destination = args.output or (directory / name)
-                check_destination(destination)
-                result = decode(inner)
-                if args.dir is not None:
-                    directory.mkdir(parents=True, exist_ok=True)
-                write_file(destination, result)
-            print(destination)
-        else:
-            data = args.input.read_bytes()
-            if args.mode == "encode":
-                result, count, rank_bytes = encode(data, args.prefix)
-                print(f"input={len(data)} B, tokens={count}, ranks={rank_bytes} B", file=sys.stderr)
-            else:
-                result = decode(data)
-            write_file(args.output, result)
-            print(f"output={len(result)} B", file=sys.stderr)
+        with Display(terminal=True) as display:
+            result = run(args, display)
+        print(result)
+    except KeyboardInterrupt:
+        parser.exit(130, "tokz: interrupted\n")
     except (ImportError, OSError, RuntimeError, ValueError, tarfile.TarError) as exc:
         parser.exit(1, f"error: {exc}\n")
 
