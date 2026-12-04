@@ -52,10 +52,13 @@ LoRA 冻结基础模型，先扫描全文件的 token 排名，优先训练排�
 
 文本成功完成 Qwen 编码后，ztok 保留 LoRA 和排名流，归档大小可能超过原文件。
 
-长文本按 512 个 token 固定分块。每块从同一前缀开始，整份文件共用一份 LoRA。CUDA 每批最多并行处理 8 个独立块，压缩和解压使用同样的批次形状和块内顺序。日志会报告基础模型和最终编码的第 0 名占比及 ESC 数量。旧版固定切块和动态切块归档仍可解压。
+长文本按 512 个 token 固定分块。每块从同一前缀开始，整份文件共用一份 LoRA。CUDA 按当前可用显存选择批次，最多 64 块。可以用 `--batch-size N` 指定批次大小，显存不足时会缩小批次重试。自动设备模式在显存连模型或单个块都放不下时改用 CPU。归档记录实际使用的批次，解压按同样的批次形状和顺序运行。日志会报告批次、第 0 名占比和 ESC 数量。
+
+排名流会比较 rANS 和变长整数两种表示。单文件归档选外层 zstd 压缩后更小的那一种，tar 成员以各自的 zstd 大小估计。旧版固定切块和动态切块归档仍可解压。
 
 ```sh
 uv run ztok compress input.txt input.ztok
+uv run ztok c input.txt tuned.ztok --batch-size 4
 uv run ztok decompress input.ztok restored.txt
 sha256sum input.txt restored.txt
 cmp input.txt restored.txt

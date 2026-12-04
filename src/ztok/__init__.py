@@ -39,6 +39,7 @@ MODELS_DIR = Path(__file__).resolve().parents[2] / "models"
 LORA_MAGIC = b"ZTOK-LORA-1\n"
 ADAPTIVE_LORA_MAGIC = b"ZTOK-LORA-2\n"
 BATCH_LORA_MAGIC = b"ZTOK-LORA-3\n"
+PACKED_LORA_MAGIC = b"ZTOK-LORA-4\n"
 RAW_MAGIC = b"ZTOK-RAW-1\n"
 FILE_MAGIC = b"ZTOK-FILE-1\n"
 TAR_MAGIC = b"ZTOK-TAR-1\n"
@@ -53,7 +54,7 @@ LORA_FEATURES = 32
 LORA_RANK = 2
 LORA_MAX_ROWS = 48
 LORA_CONTEXT = 512
-CUDA_BLOCK_BATCH = 8
+MAX_BLOCK_BATCH = 64
 LORA_HARD_SAMPLES = 768
 LORA_ANCHOR_SAMPLES = 256
 DEFAULT_LORA_STEPS = 128
@@ -200,7 +201,7 @@ class Display:
             self.log(self.encoding_summary())
 
     def encoding_summary(self):
-        return (f"{self.rank_count:,} token ranks → {self.rank_bytes:,} B (rANS + tail)"
+        return (f"{self.rank_count:,} token ranks → {self.rank_bytes:,} B"
                 f"  ·  LoRA: {self.lora_bytes:,} B  ·  before zstd"
                 f"  ·  #0: {self.rank_hits:,}  ·  ESC: {self.rank_escapes:,}")
 
@@ -364,6 +365,7 @@ class ModelRanker:
         ).to(device).eval()
         self.config = self.model.config.text_config
         self.cache = None
+        self.batch_probe_peaks = {}
 
     def tokens(self, text):
         return self.tokenizer.encode(text, add_special_tokens=False)
@@ -413,6 +415,13 @@ class ModelRanker:
             score = logits.kthvalue(logits.numel() - rank).values
         above = (logits > score).count_nonzero().item()
         return (logits == score).nonzero()[rank - above, 0].item()
+
+    def batch_tokens_at_rank(self, scores, ranks):
+        tokens = scores[:len(ranks)].argmax(dim=1).tolist()
+        for lane, rank in enumerate(ranks):
+            if rank:
+                tokens[lane] = self.token_at_rank(scores[lane], rank)
+        return tokens
 
     def preview(self, logits, token, rank):
         cutoff = logits.topk(5, sorted=False).values.min()
@@ -524,6 +533,20 @@ class RankEntropyReader:
             raise ValueError("trailing entropy rank data")
 
 
+class VarintRankReader:
+    def __init__(self, payload):
+        self.payload = payload
+        self.offset = 0
+
+    def read(self, vocab_size):
+        rank, self.offset = read_rank(self.payload, self.offset, vocab_size)
+        return rank
+
+    def check_end(self):
+        if self.offset != len(self.payload):
+            raise ValueError("trailing varint rank data")
+
+
 def lora_features(hidden):
     stride = max(1, hidden.shape[-1] // LORA_FEATURES)
     return hidden[..., ::stride][..., :LORA_FEATURES].contiguous()
@@ -577,6 +600,36 @@ def read_lora(codec, data):
 def block_batches(count, lanes):
     for start in range(0, count, LORA_CONTEXT * lanes):
         yield range(start, min(count, start + LORA_CONTEXT * lanes), LORA_CONTEXT)
+
+
+def choose_batch_size(codec, prompt, tokens, limit):
+    if limit is not None and (type(limit) is not int or not 1 <= limit <= MAX_BLOCK_BATCH):
+        raise ValueError(f"batch size must be between 1 and {MAX_BLOCK_BATCH}")
+    blocks = (len(tokens) + LORA_CONTEXT - 1) // LORA_CONTEXT
+    lanes = min(blocks, limit or (MAX_BLOCK_BATCH if codec.device == "cuda" else 1))
+    if codec.device != "cuda" or lanes == 1 or limit is not None:
+        return lanes
+    cuda = codec.torch.cuda
+    codec.cache = None
+    allocated = cuda.memory_allocated()
+    free, _ = cuda.mem_get_info()
+    reusable = cuda.memory_reserved() - allocated
+    window = prompt + tokens[:LORA_CONTEXT - 1]
+    peak = codec.batch_probe_peaks.get(len(window))
+    if peak is None:
+        cuda.reset_peak_memory_stats()
+        try:
+            # A full training window is the largest forward pass in the encoder.
+            codec.hidden_batch([window])
+            peak = cuda.max_memory_allocated() - allocated
+            codec.batch_probe_peaks[len(window)] = peak
+        except codec.torch.OutOfMemoryError:
+            return 1
+        finally:
+            codec.cache = None
+    budget = free + reusable
+    reserve = max(512 * 1024 * 1024, budget // 5)
+    return max(1, min(lanes, (budget - reserve) // max(1, peak)))
 
 
 def rank_cost(rank):
@@ -755,7 +808,7 @@ def batch_rank_stream(codec, prompt, display, adapter, count, lanes, *, tokens=N
                 result.extend(ranks)
             else:
                 ranks = [reader.read(codec.config.vocab_size) for _ in positions]
-                next_tokens = [codec.token_at_rank(row, rank) for row, rank in zip(scores, ranks)]
+                next_tokens = codec.batch_tokens_at_rank(scores, ranks)
                 for position, token in zip(positions, next_tokens):
                     result[position] = token
             display.step(codec, scores[active - 1], next_tokens[-1], ranks, encoding=encoding)
@@ -824,7 +877,22 @@ def ranker(device):
     return ModelRanker(device)
 
 
-def encode(source, prefix, display, label="Encoding", device="auto", *, lora_steps=DEFAULT_LORA_STEPS):
+def encoder_ranker(request, display):
+    device = device_for(request)
+    if device != "cuda" or request == "cuda":
+        return ranker(device)
+    from torch import OutOfMemoryError, cuda
+
+    try:
+        return ranker(device)
+    except OutOfMemoryError:
+        display.log("CUDA memory cannot fit the model; using CPU")
+    cuda.empty_cache()
+    return ranker("cpu")
+
+
+def encode(source, prefix, display, label="Encoding", device="auto", *, lora_steps=DEFAULT_LORA_STEPS,
+           batch_size=None, measure=len):
     text = source.decode("utf-8")
     if not text.startswith(prefix):
         raise ValueError("the input must start with the specified prefix")
@@ -832,39 +900,65 @@ def encode(source, prefix, display, label="Encoding", device="auto", *, lora_ste
     if text == prefix or (not prefix and looks_random(source)):
         display.log(f"{label}: skipping the model for empty or high-entropy UTF-8")
         return RAW_MAGIC + digest.encode("ascii") + b"\n" + source, 0, len(source)
-    codec = ranker(device_for(device))
+    codec = encoder_ranker(device, display)
     suffix = text[len(prefix):]
     tokens = codec.tokens(suffix)
     if not tokens or codec.text(tokens) != suffix:
         raise UnrankableText("the tokenizer cannot round-trip this input exactly")
     prompt = (codec.tokens(prefix) or [codec.config.eos_token_id])[-RESUME_CONTEXT:]
-    lanes = CUDA_BLOCK_BATCH if codec.device == "cuda" else 1
-    lanes = min(lanes, (len(tokens) + LORA_CONTEXT - 1) // LORA_CONTEXT)
-    trained = train_lora(codec, prompt, tokens, display, lanes, max_steps=lora_steps)
-    display.log(f"Stored output LoRA: {len(trained)} B")
-    display.start(label, len(tokens), f"{codec.hardware} · batch {lanes}")
-    ranks = batch_rank_stream(codec, prompt, display, read_lora(codec, trained), len(tokens), lanes, tokens=tokens)
+    lanes = choose_batch_size(codec, prompt, tokens, batch_size)
+    display.log(f"Block batch size: {lanes}")
+    trained = None
+    while True:
+        try:
+            if trained is None:
+                trained = train_lora(codec, prompt, tokens, display, lanes, max_steps=lora_steps)
+                display.log(f"Stored output LoRA: {len(trained)} B")
+            display.start(label, len(tokens), f"{codec.hardware} · batch {lanes}")
+            ranks = batch_rank_stream(codec, prompt, display, read_lora(codec, trained),
+                                      len(tokens), lanes, tokens=tokens)
+        except codec.torch.OutOfMemoryError:
+            codec.cache = None
+            if codec.device != "cuda" or (lanes == 1 and device != "auto"):
+                raise
+        else:
+            break
+        codec.torch.cuda.empty_cache()
+        if lanes == 1:
+            display.log("CUDA memory cannot fit one block; using CPU")
+            codec = ranker("cpu")
+            trained = None
+        else:
+            lanes //= 2
+            display.log(f"CUDA out of memory; retrying with {lanes} blocks per batch")
+    # ZTOK-LORA-4 identifies this pinned Qwen model, revision and encoder level.
     metadata = {
-        "model": MODEL,
-        "revision": REVISION,
         "runtime": runtime_versions(),
         "prefix": prefix,
         "tokens": len(tokens),
         "sha256": digest,
-        "level": 3,
         "lanes": lanes,
         "adapter_bytes": len(trained),
     }
     if codec.profile:
         metadata["device"] = codec.profile
+    def build(coded, header):
+        return PACKED_LORA_MAGIC + json.dumps(header, separators=(",", ":")).encode("ascii") + b"\n" + trained + coded
+
     coded_ranks = entropy_ranks(ranks)
+    inner = build(coded_ranks, metadata)
+    varints = bytearray()
+    for rank in ranks:
+        append_rank(varints, rank)
+    varint_inner = build(bytes(varints), {**metadata, "rank_codec": "varint"})
+    rank_codec = "rANS"
+    if measure(varint_inner) < measure(inner):
+        inner, coded_ranks, rank_codec = varint_inner, varints, "varint"
     hits = ranks.count(0)
     escapes = sum(rank >= RANK_TAIL for rank in ranks)
-    display.log(f"Encoded ranks: {hits:,}/{len(ranks):,} rank #0, {escapes:,} ESC")
+    display.log(f"Encoded ranks ({rank_codec}): {hits:,}/{len(ranks):,} rank #0, {escapes:,} ESC")
     display.record_encoding(len(ranks), len(coded_ranks), len(trained), hits, escapes)
-    payload = trained + coded_ranks
-    header = json.dumps(metadata, separators=(",", ":")).encode("ascii")
-    return BATCH_LORA_MAGIC + header + b"\n" + payload, len(tokens), len(payload)
+    return inner, len(tokens), len(trained) + len(coded_ranks)
 
 
 def decode(inner, display, label="Decoding"):
@@ -873,7 +967,9 @@ def decode(inner, display, label="Decoding"):
         if not separator or sha256(source).hexdigest().encode("ascii") != digest:
             raise ValueError("decoded text checksum mismatch")
         return source
-    if inner.startswith(BATCH_LORA_MAGIC):
+    if inner.startswith(PACKED_LORA_MAGIC):
+        magic = PACKED_LORA_MAGIC
+    elif inner.startswith(BATCH_LORA_MAGIC):
         magic = BATCH_LORA_MAGIC
     elif inner.startswith(ADAPTIVE_LORA_MAGIC):
         magic = ADAPTIVE_LORA_MAGIC
@@ -895,7 +991,9 @@ def decode(inner, display, label="Decoding"):
         raise ValueError("invalid original text checksum")
     if type(size) is not int or not 0 < size <= min(512, len(payload)):
         raise ValueError("invalid LoRA adapter size")
-    if (metadata.get("model"), metadata.get("revision"), metadata.get("level")) != (MODEL, REVISION, 3):
+    if magic != PACKED_LORA_MAGIC and (metadata.get("model"), metadata.get("revision"), metadata.get("level")) != (
+        MODEL, REVISION, 3
+    ):
         raise ValueError("unsupported model or LoRA level")
     if metadata.get("runtime") != runtime_versions():
         raise ValueError(f"decoding requires the encoder's runtime versions: {metadata.get('runtime')}")
@@ -904,7 +1002,9 @@ def decode(inner, display, label="Decoding"):
         raise ValueError("unsupported inference device in the archive")
     splits = ()
     lanes = metadata.get("lanes")
-    if magic == BATCH_LORA_MAGIC and (type(lanes) is not int or not 1 <= lanes <= CUDA_BLOCK_BATCH or not count):
+    batched = magic in (BATCH_LORA_MAGIC, PACKED_LORA_MAGIC)
+    if batched and (type(lanes) is not int or not 1 <= lanes <= min(MAX_BLOCK_BATCH,
+                    (count + LORA_CONTEXT - 1) // LORA_CONTEXT)):
         raise ValueError("invalid block batch size or token count")
     if magic == ADAPTIVE_LORA_MAGIC:
         splits, payload = read_split_table(payload, count)
@@ -914,9 +1014,15 @@ def decode(inner, display, label="Decoding"):
     if profile != codec.profile:
         raise ValueError(f"decoding requires the encoder's device profile: {profile}")
     trained = read_lora(codec, payload[:size])
-    reader = RankEntropyReader(payload[size:])
+    rank_codec = metadata.get("rank_codec", "rans") if magic == PACKED_LORA_MAGIC else "rans"
+    if rank_codec == "varint":
+        reader = VarintRankReader(payload[size:])
+    elif rank_codec == "rans":
+        reader = RankEntropyReader(payload[size:])
+    else:
+        raise ValueError("unknown rank stream codec")
     prompt = (codec.tokens(prefix) or [codec.config.eos_token_id])[-RESUME_CONTEXT:]
-    if magic == BATCH_LORA_MAGIC:
+    if batched:
         display.start(label, count, f"{codec.hardware} · batch {lanes}")
         tokens = batch_rank_stream(codec, prompt, display, trained, count, lanes, reader=reader)
     else:
@@ -966,7 +1072,7 @@ def file_header(name, mode, mtime, ranked):
     return FILE_MAGIC + header + b"\n"
 
 
-def pack_file(source, prefix, display, device, *, lora_steps=DEFAULT_LORA_STEPS):
+def pack_file(source, prefix, display, device, *, lora_steps=DEFAULT_LORA_STEPS, batch_size=None):
     info = regular_file_info(source)
     data = source.read_bytes()
     name = source.name
@@ -980,7 +1086,9 @@ def pack_file(source, prefix, display, device, *, lora_steps=DEFAULT_LORA_STEPS)
         display.log(f"Storing original bytes for {name!r}")
         return compress(data, False)
     try:
-        ranked, _, _ = encode(data, prefix, display, f"Encoding {name!r}", device, lora_steps=lora_steps)
+        ranked, _, _ = encode(data, prefix, display, f"Encoding {name!r}", device,
+                              lora_steps=lora_steps, batch_size=batch_size,
+                              measure=lambda stream: len(compress(stream, True)))
     except (UnicodeDecodeError, UnrankableText) as exc:
         if prefix:
             raise
@@ -1048,6 +1156,8 @@ def directory_output_error(args):
         command.extend(("--device", args.device))
     if args.lora_steps != DEFAULT_LORA_STEPS:
         command.extend(("--lora-steps", str(args.lora_steps)))
+    if args.batch_size is not None:
+        command.extend(("--batch-size", str(args.batch_size)))
     if str(args.input).startswith("-") or str(corrected).startswith("-"):
         command.append("--")
     command.extend((str(args.input), str(corrected)))
@@ -1068,10 +1178,11 @@ def write_tar_record(stream, raw, start, size):
         size -= len(chunk)
 
 
-def encode_tar(raw, stream, display, device, *, lora_steps=DEFAULT_LORA_STEPS):
+def encode_tar(raw, stream, display, device, *, lora_steps=DEFAULT_LORA_STEPS, batch_size=None):
     raw.seek(0)
     size = os.fstat(raw.fileno()).st_size
     position = 0
+    estimate = zstd_compressor()
     stream.write(TAR_MAGIC)
     with tarfile.open(fileobj=raw, mode="r:") as archive:
         for member in archive:
@@ -1092,7 +1203,8 @@ def encode_tar(raw, stream, display, device, *, lora_steps=DEFAULT_LORA_STEPS):
             data = raw.read(member.size)
             try:
                 ranked, _, _ = encode(data, "", display, f"Encoding {member.name!r}", device,
-                                      lora_steps=lora_steps)
+                                      lora_steps=lora_steps, batch_size=batch_size,
+                                      measure=lambda member_data: len(estimate.compress(member_data)))
             except (UnicodeDecodeError, UnrankableText):
                 continue
             if ranked.startswith(RAW_MAGIC):
@@ -1120,15 +1232,17 @@ def decode_tar(payload, display):
         offset = end
 
 
-def compress_tar_file(raw, destination, header, display, device, *, lora_steps=DEFAULT_LORA_STEPS):
+def compress_tar_file(raw, destination, header, display, device, *, lora_steps=DEFAULT_LORA_STEPS,
+                      batch_size=None):
     with new_output(destination) as output:
         with zstd_compressor().stream_writer(output, closefd=False) as stream:
             stream.write(header)
-            encode_tar(raw, stream, display, device, lora_steps=lora_steps)
+            encode_tar(raw, stream, display, device, lora_steps=lora_steps, batch_size=batch_size)
         return output.tell()
 
 
-def compress_directory(source, destination, level, display, device, *, lora_steps=DEFAULT_LORA_STEPS):
+def compress_directory(source, destination, level, display, device, *, lora_steps=DEFAULT_LORA_STEPS,
+                       batch_size=None):
     root = source.resolve()
     name = source.name or root.name or "root"
     if level == 0 and destination.suffix in ZSTD_SUFFIXES:
@@ -1172,7 +1286,8 @@ def compress_directory(source, destination, level, display, device, *, lora_step
     with TemporaryFile(dir=destination.parent) as raw:
         write_archive(raw)
         header = file_header(tar_name, 0o644, root.stat().st_mtime_ns, True)
-        return compress_tar_file(raw, destination, header, display, device, lora_steps=lora_steps)
+        return compress_tar_file(raw, destination, header, display, device, lora_steps=lora_steps,
+                                 batch_size=batch_size)
 
 
 def unpack_file(inner, output, directory, display):
@@ -1248,7 +1363,7 @@ def run(args, display):
     if args.mode == "compress":
         if directory_input:
             size = compress_directory(args.input, args.output, args.level, display, args.device,
-                                      lora_steps=args.lora_steps)
+                                      lora_steps=args.lora_steps, batch_size=args.batch_size)
             return f"{args.output} ({size} B)"
         if args.level == 0:
             size = compress_zstd_file(args.input, args.output)
@@ -1261,12 +1376,13 @@ def run(args, display):
                     header = file_header(args.input.name, info.st_mode, info.st_mtime_ns, True)
                     try:
                         size = compress_tar_file(raw, args.output, header, display, args.device,
-                                                 lora_steps=args.lora_steps)
+                                                 lora_steps=args.lora_steps, batch_size=args.batch_size)
                     except tarfile.ReadError:
                         pass
                     else:
                         return f"{args.output} ({size} B)"
-        result = pack_file(args.input, args.prefix, display, args.device, lora_steps=args.lora_steps)
+        result = pack_file(args.input, args.prefix, display, args.device, lora_steps=args.lora_steps,
+                           batch_size=args.batch_size)
         write_file(args.output, result)
         return f"{args.output} ({len(result)} B)"
     if args.mode == "decompress":
@@ -1290,7 +1406,7 @@ def run(args, display):
     data = args.input.read_bytes()
     if args.mode == "encode":
         result, count, payload_bytes = encode(data, args.prefix, display, device=args.device,
-                                              lora_steps=args.lora_steps)
+                                              lora_steps=args.lora_steps, batch_size=args.batch_size)
         display.log(f"input={len(data)} B, tokens={count}, payload={payload_bytes} B")
     else:
         result = decode(data, display)
@@ -1330,6 +1446,8 @@ def main():
             command.add_argument("--prefix", default="", help="exact opening text to seed the model")
             command.add_argument("--lora-steps", type=positive_int, default=DEFAULT_LORA_STEPS, metavar="N",
                                  help=f"maximum LoRA training steps (default: {DEFAULT_LORA_STEPS})")
+            command.add_argument("--batch-size", type=positive_int, metavar="N",
+                                 help=f"block batch size 1–{MAX_BLOCK_BATCH} (default: auto)")
             command.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto",
                                  help="inference device (default: CUDA when available)")
             if mode == "compress":
@@ -1337,6 +1455,8 @@ def main():
                                      help="0: native zstd; 3: Qwen + LoRA; .zst/.zstd outputs use zstd")
 
     args = parser.parse_args()
+    if getattr(args, "batch_size", None) is not None and args.batch_size > MAX_BLOCK_BATCH:
+        parser.error(f"--batch-size must be at most {MAX_BLOCK_BATCH}")
     if args.mode == "compress":
         if args.output.suffix in ZSTD_SUFFIXES:
             args.level = 0
