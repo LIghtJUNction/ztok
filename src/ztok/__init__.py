@@ -11,7 +11,7 @@ from hashlib import sha256
 from heapq import heappush, heapreplace
 from importlib.metadata import version
 import json
-from math import isfinite, log2
+from math import isfinite, log, log2
 import os
 from pathlib import Path
 from random import Random
@@ -61,12 +61,15 @@ RANS_BASE = 1 << 23
 LORA_FEATURES = 32
 LORA_RANK = 2
 LORA_MAX_ROWS = 48
+LORA_CAPACITIES = ((2, 48), (4, 96), (8, 160), (16, 256), (32, 512))
+MAX_LORA_BYTES = 32 * 1024
 LORA_CONTEXT = 512
 MAX_BLOCK_BATCH = 64
 LORA_HARD_SAMPLES = 768
 LORA_ANCHOR_SAMPLES = 256
 DEFAULT_LORA_STEPS = 128
 DEFAULT_LORA_ROUNDS = 2
+MIN_LORA_SOURCE_BYTES = 1024
 FEATURE_RAM_LIMIT = 128 * 1024 * 1024
 COMPRESSED_SIGNATURES = (b"\x1f\x8b", b"PK\x03\x04", b"PK\x05\x06", b"\x28\xb5\x2f\xfd",
                          b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"\xfd7zXZ\x00", b"7z\xbc\xaf\x27\x1c", b"BZh")
@@ -137,6 +140,9 @@ class Display:
         self.encoding = True
         self.rank_count = self.rank_bytes = self.lora_bytes = 0
         self.rank_hits = self.rank_escapes = 0
+        self.ratio_target = None
+        self.ratio_points = []
+        self.training_interrupted = False
         self.stack = ExitStack()
 
     def __enter__(self):
@@ -215,6 +221,33 @@ class Display:
                 f"  ·  LoRA: {self.lora_bytes:,} B  ·  before zstd"
                 f"  ·  #0: {self.rank_hits:,}  ·  ESC: {self.rank_escapes:,}")
 
+    def ratio_checkpoint(self, label, size, source_size, adapter_size):
+        ratio = size / source_size
+        best = min(ratio, self.ratio_points[-1][4]) if self.ratio_points else ratio
+        self.ratio_points.append((label, size, adapter_size, ratio, best))
+        self.log(f"{label}: {size:,} B ({ratio:.2%}), LoRA {adapter_size:,} B · best {best:.2%}")
+
+    def ratio_summary(self):
+        values = [row[4] for row in self.ratio_points]
+        low, high = values[-1], values[0]
+        width = min(24, len(values))
+        samples = [values[i * (len(values) - 1) // max(1, width - 1)] for i in range(width)]
+        bars = "▁▂▃▄▅▆▇█"
+        if high > low:
+            curve = "".join(bars[round(7 * (value - low) / (high - low))] for value in samples)
+        else:
+            curve = "▄" * width
+        status = "reached" if values[-1] <= self.ratio_target else "above target"
+        return f"{curve}  {values[0]:.2%} → {values[-1]:.2%} · target {self.ratio_target:.2%} ({status})"
+
+    def lower_panel(self, height, width):
+        if not self.ratio_points:
+            return self.rank_panel(height, width)
+        rows = [Text(self.ratio_summary(), style="bold cyan", overflow="fold")]
+        for label, size, adapter_size, ratio, _ in self.ratio_points[-max(1, height - 3):]:
+            rows.append(Text(f"{label:<11} {ratio:>7.2%}   {size:>8,} B   LoRA {adapter_size:,} B",
+                             no_wrap=True, overflow="ellipsis"))
+        return Panel(Group(*rows), title="Compression target", border_style="cyan")
     def activity(self):
         return f"{self.label}  ·  {self.backend}" if self.backend else self.label
 
@@ -254,14 +287,16 @@ class Display:
                 preview_height = 16
                 sidebar.split_column(
                     Layout(self.prediction_panel(preview_height - 2, preview_width), size=preview_height),
-                    Layout(self.rank_panel(body_height - preview_height - 2, preview_width)),
+                    Layout(self.lower_panel(body_height - preview_height - 2, preview_width)),
                 )
             else:
                 sidebar.update(self.prediction_panel(body_height - 2, preview_width))
             body.split_row(Layout(log), sidebar)
         elif preview_height:
+            panel = (self.lower_panel(preview_height - 2, width) if self.ratio_points else
+                     self.prediction_panel(preview_height - 2, width))
             body.split_column(Layout(log),
-                              Layout(self.prediction_panel(preview_height - 2, width), size=preview_height))
+                              Layout(panel, size=preview_height))
         else:
             body.update(log)
         footer = Group(Text(self.activity(), style="bold", no_wrap=True, overflow="ellipsis"),
@@ -585,8 +620,13 @@ class OutputLoRA:
 
 def read_lora(codec, data):
     torch = codec.torch
-    rank, maximum = LORA_RANK, LORA_MAX_ROWS
-    rows, offset = read_rank(data, 0, maximum + 1)
+    rank, maximum, offset = LORA_RANK, LORA_MAX_ROWS, 0
+    if data.startswith(b"\0"):
+        rank, offset = read_rank(data, 1, LORA_CAPACITIES[-1][0] + 1)
+        maximum = LORA_CAPACITIES[-1][1]
+        if not rank:
+            raise ValueError("invalid LoRA rank")
+    rows, offset = read_rank(data, offset, maximum + 1)
     if rows == 0:
         raise ValueError("empty LoRA adapter")
     ids = []
@@ -759,6 +799,9 @@ def training_rows(features, ranks, allowed):
 
 def pack_lora(ids, a, b):
     data = bytearray()
+    if a.size(0) != LORA_RANK or len(ids) > LORA_MAX_ROWS:
+        data.append(0)
+        append_rank(data, a.size(0))
     append_rank(data, len(ids))
     for token in ids:
         append_rank(data, token)
@@ -800,37 +843,65 @@ def prepare_calibration(codec, ids, calibration):
     return batches
 
 
-def checkpoint_score(codec, data, batches):
-    adapter = read_lora(codec, data)
+def checkpoint_score(codec, data, batches, selected):
+    adapter = read_lora(codec, data) if data else None
     ranks = []
     with codec.torch.no_grad():
         for tokens, features, scores, base in batches:
             scores = scores.to(codec.device)
-            scores[:, adapter.ids] = base + (features @ adapter.a.T) @ adapter.b.T
+            scores[:, selected] = base
+            if adapter is not None:
+                scores[:, adapter.ids] += (features @ adapter.a.T) @ adapter.b.T
             ranks.extend(codec.batch_ranks(scores, tokens))
     return -ranks.count(0), sum(rank >= RANK_TAIL for rank in ranks), sum(map(rank_cost, ranks))
 
 
-def train_lora(codec, tape, ranks, display, previous, *, max_steps=DEFAULT_LORA_STEPS):
+def gated_checkpoint(ids, a, b, rank_gate, row_gate, strength):
+    effective = b.detach() * strength
+    if rank_gate is None:
+        return pack_lora(ids, a, effective)
+    columns = rank_gate.detach() >= 0
+    rows = row_gate.detach() >= 0
+    if not columns.any() or not rows.any():
+        return b""
+    kept_ids = [token for token, keep in zip(ids, rows.tolist()) if keep]
+    effective = effective * rank_gate.detach().sigmoid() * row_gate.detach().sigmoid()[:, None]
+    return pack_lora(kept_ids, a[columns], effective[rows][:, columns])
+
+
+def train_lora(codec, tape, ranks, display, previous, *, max_steps=DEFAULT_LORA_STEPS, capacity=None):
     if type(max_steps) is not int or max_steps <= 0:
         raise ValueError("LoRA training steps must be a positive integer")
     torch = codec.torch
     adapter = read_lora(codec, previous) if previous is not None else None
-    allowed = set(adapter.ids.tolist()) if adapter is not None else set()
-    hard, anchors, costs = training_rows(tape, ranks, allowed)
+    previous_ids = adapter.ids.tolist() if adapter is not None else []
+    rank, row_limit = capacity or (LORA_RANK, LORA_MAX_ROWS)
+    hard, anchors, costs = training_rows(tape, ranks, set(previous_ids) if capacity is None else set())
     if not hard:
         return previous
     present = {row[2] for row in hard}
     priority_ids = [token for token, _ in costs.most_common() if token in present]
-    ids = sorted(allowed or priority_ids[:LORA_MAX_ROWS])
+    ids = sorted(list(dict.fromkeys(previous_ids + priority_ids))[:row_limit] if capacity else
+                 previous_ids or priority_ids[:row_limit])
     positions = Random(0).sample(range(len(ranks)), min(256, len(ranks)))
     calibration = [(tape.tokens[i], tape.read(i, i + 1)[0]) for i in sorted(positions)]
-    rank = LORA_RANK
-    a = (adapter.a.detach().clone() if adapter is not None
-         else 0.05 * torch.eye(LORA_FEATURES, device=codec.device)[:rank]).requires_grad_()
-    b = (adapter.b.detach().clone() if adapter is not None
-         else torch.zeros((len(ids), rank), device=codec.device)).requires_grad_()
-    best = previous or pack_lora(ids, a, b)
+    a = 0.05 * torch.eye(LORA_FEATURES, device=codec.device)[:rank].clone()
+    b = torch.zeros((len(ids), rank), device=codec.device)
+    rank_gate = row_gate = None
+    if capacity is not None:
+        rank_gate = torch.full((rank,), 1.0, device=codec.device, requires_grad=True)
+        row_gate = torch.full((len(ids),), 1.0, device=codec.device, requires_grad=True)
+    if adapter is not None:
+        old_rank = min(adapter.a.size(0), rank)
+        a[:old_rank] = adapter.a[:old_rank]
+        for row, token in enumerate(previous_ids):
+            if token in ids:
+                b[ids.index(token), :old_rank] = adapter.b[row, :old_rank]
+        if capacity is not None:
+            b /= rank_gate.detach()[0].sigmoid() ** 2
+    a.requires_grad_()
+    b.requires_grad_()
+    best = previous or (b"" if capacity else pack_lora(ids, a, b))
     if hard:
         columns = {token: index for index, token in enumerate(ids)}
         selected = torch.tensor(ids, device=codec.device)
@@ -855,34 +926,53 @@ def train_lora(codec, tape, ranks, display, previous, *, max_steps=DEFAULT_LORA_
         selected_target = target_cols[:, None] == torch.arange(len(ids), device=codec.device)
         weights = torch.tensor([1 + row[0] / 8 if row[0] else 8 for row in samples], device=codec.device)
         batches = prepare_calibration(codec, ids, calibration)
-        baseline = best_score = checkpoint_score(codec, best, batches)
+        baseline = best_score = checkpoint_score(codec, best, batches, selected)
+        sample_scale = 8 * len(calibration) / len(ranks)
+        def objective(data, score):
+            return (score[2] + len(data) * sample_scale, score[0], score[1]) if capacity else score
+
+        best_objective = objective(best, best_score)
         best_step = 0
         trial = trial_score = None
         trial_step = 0
         patience = max(48, max_steps * 3 // 8)
-        optimizer = torch.optim.AdamW([a, b], lr=0.035)
+        variables = [a, b]
+        if capacity is not None:
+            variables.extend((rank_gate, row_gate))
+            row_cost = torch.tensor([max(1, (token.bit_length() + 6) // 7) for token in ids],
+                                    device=codec.device)
+        optimizer = torch.optim.AdamW(variables, lr=0.035)
         initial_loss = None
         for step in range(1, max_steps + 1):
             optimizer.zero_grad()
-            adjusted = base + (x @ a.T) @ b.T
+            effective = b
+            if capacity is not None:
+                keep_rank, keep_rows = rank_gate.sigmoid(), row_gate.sigmoid()
+                effective = b * keep_rank * keep_rows[:, None]
+            adjusted = base + (x @ a.T) @ effective.T
             target_delta = ((adjusted - base) * selected_target).sum(dim=1)
             competitors = torch.cat((rivals, adjusted.masked_fill(selected_target, -torch.inf)), dim=1)
             strongest = competitors.topk(RANK_TAIL, dim=1).values
             margins = torch.nn.functional.softplus(strongest - (targets + target_delta)[:, None])
             loss = ((2 * margins[:, 0] + margins.mean(dim=1) + margins[:, -1]) * weights).mean()
+            if capacity is not None:
+                expected_bytes = keep_rank.sum() * (LORA_FEATURES + keep_rows.sum()) + (keep_rows * row_cost).sum()
+                loss += expected_bytes * (8 * log(2) / len(ranks))
             if initial_loss is None:
                 initial_loss = loss.item()
             loss.backward()
             optimizer.step()
             if step % 8 == 0 or step == max_steps:
                 for strength in (1, 0.5):
-                    candidate = pack_lora(ids, a, b.detach() * strength)
-                    score = checkpoint_score(codec, candidate, batches)
-                    if trial_score is None or score < trial_score:
-                        trial, trial_score = candidate, score
+                    candidate = gated_checkpoint(ids, a, b, rank_gate, row_gate, strength)
+                    score = checkpoint_score(codec, candidate, batches, selected)
+                    key = objective(candidate, score)
+                    if trial_score is None or key < trial_score:
+                        trial, trial_score = candidate, key
                         trial_step = step
-                    if score[1] <= baseline[1] and score < best_score:
+                    if (capacity or score[1] <= baseline[1]) and key < best_objective:
                         best, best_score, best_step = candidate, score, step
+                        best_objective = key
                 if best_step == step:
                     display.log(f"LoRA step {step}: {-best_score[0]:,}/{len(calibration):,} rank #0,"
                                 f" {best_score[1]:,} ESC")
@@ -963,13 +1053,49 @@ def rank_summary(ranks):
     return -ranks.count(0), sum(rank >= RANK_TAIL for rank in ranks)
 
 
-def encode_rounds(codec, prompt, tokens, lanes, display, label, lora_steps, rounds):
+def target_rounds(codec, tape, base_ranks, lanes, display, lora_steps, rounds, target, source_size, measure):
+    best, best_ranks = b"", base_ranks
+    best_size = measure(best_ranks, best)
+    display.ratio_target = target
+    display.ratio_points.clear()
+    display.ratio_checkpoint("base", best_size, source_size, 0)
+    working, working_ranks = None, base_ranks
+    try:
+        for capacity in LORA_CAPACITIES:
+            for attempt in range(1, rounds + 1):
+                if best_size <= target * source_size:
+                    return best, best_ranks
+                steps = (lora_steps * attempt + rounds - 1) // rounds
+                label = f"r{capacity[0]}·{steps}"
+                trained = train_lora(codec, tape, working_ranks, display, working, max_steps=steps,
+                                     capacity=capacity)
+                if trained and trained != working:
+                    display.start(f"Testing compression · {label}", len(base_ranks), codec.hardware)
+                    ranks = rerank_cached(codec, tape, read_lora(codec, trained), len(base_ranks), lanes, display)
+                    working, working_ranks = trained, ranks
+                elif not trained:
+                    working, working_ranks = None, base_ranks
+                data = working or b""
+                size = measure(working_ranks, data)
+                if size < best_size:
+                    best, best_ranks, best_size = data, working_ranks, size
+                display.ratio_checkpoint(label, size, source_size, len(data))
+    except KeyboardInterrupt:
+        display.training_interrupted = True
+        display.log("Training interrupted; writing the smallest complete archive found")
+    return best, best_ranks
+
+
+def encode_rounds(codec, prompt, tokens, lanes, display, label, lora_steps, rounds, target=None):
     count = len(tokens)
     with EncodingFeatures(codec.torch, count, display) as tape:
         display.start(f"{label} · base pass", count, f"{codec.hardware} · batch {lanes}")
         ranks = batch_rank_stream(codec, prompt, display, None, count, lanes, tokens=tokens,
                                   tape=tape if rounds else None, contiguous=True)
         base_ranks = ranks
+        if target is not None:
+            adapter, ranks = target_rounds(codec, tape, base_ranks, lanes, display, lora_steps, rounds, *target)
+            return adapter, ranks, base_ranks
         best_hits, best_escapes = rank_summary(ranks)
         display.log(f"Base pass: {-best_hits:,}/{count:,} rank #0, {best_escapes:,} ESC")
         best, initial_escapes = None, best_escapes
@@ -1084,7 +1210,8 @@ def compact_rank_streams(ranks, adapter, prefix, digest, lanes, profile):
     yield COMPACT_LORA_MAGIC + bytes([flags | 2]) + body + varints, len(varints), "varint"
 
 
-def encode_text(source, prefix, display, label, device, lora_steps, batch_size, lora_rounds, measure):
+def encode_text(source, prefix, display, label, device, lora_steps, batch_size, lora_rounds, measure,
+                target_ratio=None, original_size=None):
     if type(lora_rounds) is not int or lora_rounds < 0:
         raise ValueError("LoRA rounds must be a non-negative integer")
     text = source.decode("utf-8")
@@ -1094,6 +1221,10 @@ def encode_text(source, prefix, display, label, device, lora_steps, batch_size, 
     if text == prefix or (not prefix and looks_random(source)):
         display.log(f"{label}: skipping the model for empty or high-entropy UTF-8")
         return RAW_MAGIC + digest.encode("ascii") + b"\n" + source, 0, len(source)
+    source_size = original_size or len(source)
+    if lora_rounds and source_size < MIN_LORA_SOURCE_BYTES:
+        lora_rounds = 0
+        display.log(f"Skipping LoRA training for a {source_size:,} B file; using base-model ranks")
     codec = encoder_ranker(device, display)
     suffix = text[len(prefix):]
     tokens = codec.tokens(suffix)
@@ -1104,8 +1235,15 @@ def encode_text(source, prefix, display, label, device, lora_steps, batch_size, 
     display.log(f"Block batch size: {lanes}")
     while True:
         try:
+            target = None
+            if target_ratio is not None:
+                def measure_ranks(order, adapter):
+                    return min(measure(stream) for stream, _, _ in compact_rank_streams(
+                        order, adapter, prefix, bytes.fromhex(digest), lanes, codec.profile
+                    ))
+                target = (target_ratio, source_size, measure_ranks)
             trained, ranks, base_ranks = encode_rounds(codec, prompt, tokens, lanes, display, label,
-                                                       lora_steps, lora_rounds)
+                                                       lora_steps, lora_rounds, target)
         except codec.torch.OutOfMemoryError:
             codec.cache = None
             if codec.device != "cuda" or (lanes == 1 and device != "auto"):
@@ -1142,7 +1280,10 @@ def encode_text(source, prefix, display, label, device, lora_steps, batch_size, 
 
 
 def encode(source, prefix, display, label="Encoding", device="auto", *, lora_steps=DEFAULT_LORA_STEPS,
-           batch_size=None, lora_rounds=DEFAULT_LORA_ROUNDS, measure=len):
+           batch_size=None, lora_rounds=DEFAULT_LORA_ROUNDS, measure=len, target_ratio=None):
+    if target_ratio is not None and not 0 < target_ratio <= 1:
+        raise ValueError("target ratio must be greater than 0 and at most 1")
+    original_size = len(source)
     prefix_bytes = prefix.encode("utf-8")
     digests = bytearray()
     side = b""
@@ -1159,7 +1300,7 @@ def encode(source, prefix, display, label="Encoding", device="auto", *, lora_ste
             source = text
             display.log(f"Packing {len(digests) // 32:,} SHA-256 values into {len(digests):,} B")
     stream, count, size = encode_text(source, prefix, display, label, device, lora_steps, batch_size,
-                                      lora_rounds, lambda inner: measure(side + inner))
+                                      lora_rounds, lambda inner: measure(side + inner), target_ratio, original_size)
     return side + stream, count, len(side) + size
 
 
@@ -1169,7 +1310,7 @@ def decode_compact(payload, display, label):
     flags = payload[0]
     count, offset = read_rank(payload, 1, 1 << 63)
     lanes, offset = read_rank(payload, offset, MAX_BLOCK_BATCH + 1)
-    size, offset = read_rank(payload, offset, 513)
+    size, offset = read_rank(payload, offset, MAX_LORA_BYTES + 1)
     prefix_size, offset = read_rank(payload, offset, len(payload) + 1)
     max_lanes = min(MAX_BLOCK_BATCH, (count + LORA_CONTEXT - 1) // LORA_CONTEXT)
     end = offset + 48 + prefix_size
@@ -1337,7 +1478,7 @@ def file_header(name, mode, mtime, ranked):
 
 
 def pack_file(source, prefix, display, device, *, lora_steps=DEFAULT_LORA_STEPS,
-              lora_rounds=DEFAULT_LORA_ROUNDS, batch_size=None):
+              lora_rounds=DEFAULT_LORA_ROUNDS, batch_size=None, target_ratio=None):
     info = regular_file_info(source)
     data = source.read_bytes()
     name = source.name
@@ -1353,6 +1494,7 @@ def pack_file(source, prefix, display, device, *, lora_steps=DEFAULT_LORA_STEPS,
     try:
         ranked, _, _ = encode(data, prefix, display, f"Encoding {name!r}", device,
                               lora_steps=lora_steps, lora_rounds=lora_rounds, batch_size=batch_size,
+                              target_ratio=target_ratio,
                               measure=lambda stream: len(compress(stream, True)))
     except (UnicodeDecodeError, UnrankableText) as exc:
         if prefix:
@@ -1425,6 +1567,8 @@ def directory_output_error(args):
         command.extend(("--lora-rounds", str(args.lora_rounds)))
     if args.batch_size is not None:
         command.extend(("--batch-size", str(args.batch_size)))
+    if args.target_ratio is not None:
+        command.extend(("--target-ratio", str(args.target_ratio)))
     if str(args.input).startswith("-") or str(corrected).startswith("-"):
         command.append("--")
     command.extend((str(args.input), str(corrected)))
@@ -1446,7 +1590,7 @@ def write_tar_record(stream, raw, start, size):
 
 
 def encode_tar(raw, stream, display, device, *, lora_steps=DEFAULT_LORA_STEPS,
-               lora_rounds=DEFAULT_LORA_ROUNDS, batch_size=None):
+               lora_rounds=DEFAULT_LORA_ROUNDS, batch_size=None, target_ratio=None):
     raw.seek(0)
     size = os.fstat(raw.fileno()).st_size
     position = 0
@@ -1472,6 +1616,7 @@ def encode_tar(raw, stream, display, device, *, lora_steps=DEFAULT_LORA_STEPS,
             try:
                 ranked, _, _ = encode(data, "", display, f"Encoding {member.name!r}", device,
                                       lora_steps=lora_steps, lora_rounds=lora_rounds, batch_size=batch_size,
+                                      target_ratio=target_ratio,
                                       measure=lambda member_data: len(estimate.compress(member_data)))
             except (UnicodeDecodeError, UnrankableText):
                 continue
@@ -1481,6 +1626,8 @@ def encode_tar(raw, stream, display, device, *, lora_steps=DEFAULT_LORA_STEPS,
             stream.write(pack("<BQ", 1, len(ranked)))
             stream.write(ranked)
             position = start + member.size
+            if display.training_interrupted:
+                break
     write_tar_record(stream, raw, position, size - position)
 
 
@@ -1501,17 +1648,17 @@ def decode_tar(payload, display):
 
 
 def compress_tar_file(raw, destination, header, display, device, *, lora_steps=DEFAULT_LORA_STEPS,
-                      lora_rounds=DEFAULT_LORA_ROUNDS, batch_size=None):
+                      lora_rounds=DEFAULT_LORA_ROUNDS, batch_size=None, target_ratio=None):
     with new_output(destination) as output:
         with zstd_compressor().stream_writer(output, closefd=False) as stream:
             stream.write(header)
             encode_tar(raw, stream, display, device, lora_steps=lora_steps, lora_rounds=lora_rounds,
-                       batch_size=batch_size)
+                       batch_size=batch_size, target_ratio=target_ratio)
         return output.tell()
 
 
 def compress_directory(source, destination, level, display, device, *, lora_steps=DEFAULT_LORA_STEPS,
-                       lora_rounds=DEFAULT_LORA_ROUNDS, batch_size=None):
+                       lora_rounds=DEFAULT_LORA_ROUNDS, batch_size=None, target_ratio=None):
     root = source.resolve()
     name = source.name or root.name or "root"
     if level == 0 and destination.suffix in ZSTD_SUFFIXES:
@@ -1556,7 +1703,7 @@ def compress_directory(source, destination, level, display, device, *, lora_step
         write_archive(raw)
         header = file_header(tar_name, 0o644, root.stat().st_mtime_ns, True)
         return compress_tar_file(raw, destination, header, display, device, lora_steps=lora_steps,
-                                 lora_rounds=lora_rounds, batch_size=batch_size)
+                                 lora_rounds=lora_rounds, batch_size=batch_size, target_ratio=target_ratio)
 
 
 def unpack_file(inner, output, directory, display):
@@ -1625,6 +1772,8 @@ def run(args, display):
             raise directory_output_error(args)
         if args.prefix:
             raise ValueError("--prefix is only supported for file inputs")
+        if args.target_ratio is not None and args.output.suffix == ".tar":
+            raise ValueError("--target-ratio requires Qwen compression")
     if args.output is not None:
         if args.mode == "decompress" and args.dir is not None:
             raise ValueError("choose an output path or --dir")
@@ -1633,7 +1782,7 @@ def run(args, display):
         if directory_input:
             size = compress_directory(args.input, args.output, args.level, display, args.device,
                                       lora_steps=args.lora_steps, lora_rounds=args.lora_rounds,
-                                      batch_size=args.batch_size)
+                                      batch_size=args.batch_size, target_ratio=args.target_ratio)
             return f"{args.output} ({size} B)"
         if args.level == 0:
             size = compress_zstd_file(args.input, args.output)
@@ -1647,13 +1796,13 @@ def run(args, display):
                     try:
                         size = compress_tar_file(raw, args.output, header, display, args.device,
                                                  lora_steps=args.lora_steps, lora_rounds=args.lora_rounds,
-                                                 batch_size=args.batch_size)
+                                                 batch_size=args.batch_size, target_ratio=args.target_ratio)
                     except tarfile.ReadError:
                         pass
                     else:
                         return f"{args.output} ({size} B)"
         result = pack_file(args.input, args.prefix, display, args.device, lora_steps=args.lora_steps,
-                           lora_rounds=args.lora_rounds, batch_size=args.batch_size)
+                           lora_rounds=args.lora_rounds, batch_size=args.batch_size, target_ratio=args.target_ratio)
         write_file(args.output, result)
         return f"{args.output} ({len(result)} B)"
     if args.mode == "decompress":
@@ -1678,7 +1827,7 @@ def run(args, display):
     if args.mode == "encode":
         result, count, payload_bytes = encode(data, args.prefix, display, device=args.device,
                                               lora_steps=args.lora_steps, lora_rounds=args.lora_rounds,
-                                              batch_size=args.batch_size)
+                                              batch_size=args.batch_size, target_ratio=args.target_ratio)
         display.log(f"input={len(data)} B, tokens={count}, payload={payload_bytes} B")
     else:
         result = decode(data, display)
@@ -1698,6 +1847,13 @@ def nonnegative_int(value):
     if number < 0:
         raise argparse.ArgumentTypeError("must be a non-negative integer")
     return number
+
+
+def compression_target(value):
+    ratio = float(value[:-1]) / 100 if value.endswith("%") else float(value)
+    if not 0 < ratio <= 1:
+        raise argparse.ArgumentTypeError("target ratio must be in (0, 1] or (0%, 100%]")
+    return ratio
 
 
 def main():
@@ -1727,6 +1883,8 @@ def main():
                                  help=f"maximum steps per LoRA round (default: {DEFAULT_LORA_STEPS})")
             command.add_argument("--lora-rounds", type=nonnegative_int, default=DEFAULT_LORA_ROUNDS, metavar="N",
                                  help=f"LoRA training rounds (default: {DEFAULT_LORA_ROUNDS}; 0: base model only)")
+            command.add_argument("--target-ratio", type=compression_target, metavar="RATIO",
+                                 help="seek an archive/source size ratio, such as 0.3 or 30%%")
             command.add_argument("--batch-size", type=positive_int, metavar="N",
                                  help=f"block batch size 1–{MAX_BLOCK_BATCH} (default: auto)")
             command.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto",
@@ -1743,11 +1901,15 @@ def main():
             args.level = 0
         if args.level == 0 and args.prefix:
             parser.error("--prefix requires the Qwen inner encoder")
+        if args.level == 0 and args.target_ratio is not None:
+            parser.error("--target-ratio requires the Qwen inner encoder")
     try:
         with Display(terminal=True) as display:
             result = run(args, display)
         if display.rank_count:
             print(display.encoding_summary(), file=sys.stderr)
+        if display.ratio_points:
+            print(display.ratio_summary(), file=sys.stderr)
         print(result)
     except KeyboardInterrupt:
         parser.exit(130, "ztok: interrupted\n")
