@@ -113,7 +113,8 @@ class Display:
         self.total = self.done = 0
         self.started = self.last_token = self.last_refresh = monotonic()
         self.prediction = None
-        self.recent_ranks = deque(maxlen=24)
+        self.recent_symbols = deque(maxlen=512)
+        self.rank_buckets = [0] * 4
         self.encoding = True
         self.rank_count = self.rank_bytes = self.lora_bytes = 0
         self.stack = ExitStack()
@@ -145,14 +146,16 @@ class Display:
         self.total = total
         self.done = 0
         self.prediction = None
-        self.recent_ranks.clear()
+        self.recent_symbols.clear()
+        self.rank_buckets = [0] * 4
         self.started = self.last_token = self.last_refresh = monotonic()
         self.log(f"{label}: 0/{total} tokens" if total else label)
 
     def step(self, codec, logits, token, rank, *, encoding):
         self.done += 1
         if self.dashboard:
-            self.recent_ranks.append(rank)
+            self.recent_symbols.append((self.done, rank_symbol(rank)))
+            self.rank_buckets[bisect_right((1, 5, RANK_TAIL), rank)] += 1
         now = monotonic()
         self.last_token = now
         if now - self.last_refresh < (0.2 if self.dashboard else 1) and self.done < self.total:
@@ -217,8 +220,16 @@ class Display:
         body = Layout()
         if side_by_side:
             preview_width = min(68, max(46, width * 45 // 100))
-            panel = self.prediction_panel(body_height - 2, preview_width)
-            body.split_row(Layout(log), Layout(panel, size=preview_width))
+            sidebar = Layout(size=preview_width)
+            if body_height >= 24:
+                preview_height = 16
+                sidebar.split_column(
+                    Layout(self.prediction_panel(preview_height - 2, preview_width), size=preview_height),
+                    Layout(self.rank_panel(body_height - preview_height - 2, preview_width)),
+                )
+            else:
+                sidebar.update(self.prediction_panel(body_height - 2, preview_width))
+            body.split_row(Layout(log), sidebar)
         elif preview_height:
             body.split_column(Layout(log),
                               Layout(self.prediction_panel(preview_height - 2, width), size=preview_height))
@@ -273,17 +284,38 @@ class Display:
             row.append(f"{bar:<{bar_width}}  ", style="green")
             row.append(value, style="bold cyan" if candidate == token else "")
             rows.append(row)
-        recent = self.recent_ranks.copy()
-        if recent and len(rows) + 7 <= height:
-            stream = Text()
-            for recent_rank in recent:
-                stream.append(f"{rank_symbol(recent_rank):>2} ",
-                              style="yellow" if recent_rank >= RANK_TAIL else "")
-            rows.extend((Text(), Text(f"Last {len(recent)} rANS symbols", style="bold"), stream))
         if len(rows) + 3 <= height:
             rows.extend((Text(), Text("␠ marks a space in token text.", style="dim"),
                          Text("rANS packs all symbols into one stream.", style="dim")))
         return Panel(Group(*rows), title=title, border_style="cyan")
+
+    def rank_panel(self, height, width):
+        counts = self.rank_buckets.copy()
+        total = sum(counts)
+        if not total:
+            return Panel(Text("Waiting for token ranks…", style="dim"), title="Rank distribution")
+
+        rows = []
+        bar_width = min(24, width - 34)
+        labels = ("#0  Top hit", "#1–4", f"#5–{RANK_TAIL - 1}", f"#{RANK_TAIL}+ ESC")
+        for label, count in zip(labels, counts):
+            ratio = count / total
+            row = Text(f"{label:<13} {ratio:>6.1%}  ", no_wrap=True, overflow="ellipsis")
+            row.append(f"{'━' * round(ratio * bar_width):<{bar_width}}", style="cyan")
+            row.append(f" {count:>8,}", style="dim")
+            rows.append(row)
+        visible_rows = height - len(rows) - 2
+        if visible_rows > 0:
+            columns = (width - 14) // 3
+            symbols = list(self.recent_symbols.copy())[-visible_rows * columns:]
+            rows.extend((Text(), Text("Recent rANS symbols  ·  left = token #", style="bold")))
+            for start in range(0, len(symbols), columns):
+                batch = symbols[start:start + columns]
+                row = Text(f"{batch[0][0]:>8,}  ", style="dim", no_wrap=True, overflow="ellipsis")
+                for _, symbol in batch:
+                    row.append(f"{symbol:>2} ", style="bold yellow" if symbol == RANK_TAIL else "default")
+                rows.append(row)
+        return Panel(Group(*rows), title="Rank distribution", border_style="bright_black")
 
 
 class UnrankableText(ValueError):
@@ -893,19 +925,25 @@ def compress_directory(source, destination, level, display, device):
     def exclude_output(member):
         return None if member.name == excluded else member
 
+    def write_archive(stream):
+        with tarfile.open(fileobj=stream, mode="w|") as archive:
+            archive.add(root, arcname=name, filter=exclude_output)
+
     display.start(f"Archiving {str(source)!r} as tar")
+    if destination.suffix == ".tar":
+        with new_output(destination) as output:
+            write_archive(output)
+            return output.tell()
     if level == 0:
         with new_output(destination) as output:
             with zstd_compressor().stream_writer(output, closefd=False) as stream:
-                with tarfile.open(fileobj=stream, mode="w|") as archive:
-                    archive.add(root, arcname=name, filter=exclude_output)
+                write_archive(stream)
             return output.tell()
     suffixes = destination.suffixes
     outer_suffixes = "".join(suffixes[suffixes.index(".tar") + 1:])
     tar_name = destination.name.removesuffix(outer_suffixes)
     with TemporaryFile(dir=destination.parent) as raw:
-        with tarfile.open(fileobj=raw, mode="w|") as archive:
-            archive.add(root, arcname=name, filter=exclude_output)
+        write_archive(raw)
         header = file_header(tar_name, 0o644, root.stat().st_mtime_ns, True)
         return compress_tar_file(raw, destination, header, display, device)
 
@@ -1049,7 +1087,7 @@ def main():
                                  help="stream a plain zstd frame without interpreting its contents")
         else:
             command.add_argument("output", type=Path,
-                                 help="output filename (include .tar for a directory input)"
+                                 help="for directories, .tar writes plain tar; use .tar.ztok for compression"
                                  if mode == "compress" else None)
         if mode in ("encode", "compress"):
             command.add_argument("--prefix", default="", help="exact opening text to seed the model")
