@@ -8,21 +8,23 @@
 
 ```sh
 uv sync
-uv run ztok compress notes.txt notes.ztok
-uv run ztok decompress notes.ztok restored.txt
+uv run ztok c notes.txt notes.ztok
+uv run ztok d notes.ztok restored.txt
 ```
 
 首次需要推理时，ztok 先找项目的 `models/` 目录和 Hugging Face 缓存，缺少权重时下载 [固定版本的 Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B/tree/2fc06364715b967f1860aea9cf38778875588b17)，约 1.75 GB。可以用 `ZTOK_MODEL_DIR` 指向已有的 Qwen 模型目录，或用 `HF_HUB_OFFLINE=1` 离线运行。
 
 ```sh
-uv run ztok compress folder/ folder.tar.ztok
-uv run ztok decompress folder.tar.ztok
+uv run ztok c folder/ folder.tar.ztok
+uv run ztok d folder.tar.ztok
 tar -xf folder.tar
 ```
 
 压缩目录时，输出后缀必须包含 `.tar`。例如 `folder.tar.ztok`，或第 0 档的 `folder.tar.zst`。写漏时，ztok 会报错并给出可复制的修正命令。默认档逐个检查 tar 成员，适合的文本文件分别用 Qwen 和即时 LoRA 编码，再用 zstd 压缩；第 0 档把 tar 直接交给 zstd。解压后得到完整的 tar 文件。已有的未压缩 tar 也支持按成员编码。
 
 解压默认恢复原文件名。可以用第二个参数指定输出路径，或用 `--dir` 指定恢复目录。支持别名 `c` 和 `d`，已有文件会报冲突。压缩默认优先使用 CUDA。`--device cpu` 或 `--device cuda` 可以显式选择。交互式终端会显示日志、当前 token 的概率分布和底部进度条。模型归档要求与编码侧匹配的推理环境。
+
+解压 0.1.0 生成的 Tiny-LLM（旧第 1 档）和普通 Qwen（旧第 2 档）模型归档时，使用 `ztok==0.1.0`。
 
 ## 编码模式
 
