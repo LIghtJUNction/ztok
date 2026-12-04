@@ -1,0 +1,5 @@
+/.venv/
+/models/Qwen3.5-0.8B/
+__pycache__/
+*.qrank
+*.qrank.zst
