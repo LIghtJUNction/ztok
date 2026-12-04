@@ -56,6 +56,7 @@ LORA_CONTEXT = 512
 CUDA_BLOCK_BATCH = 8
 LORA_HARD_SAMPLES = 768
 LORA_ANCHOR_SAMPLES = 256
+DEFAULT_LORA_STEPS = 128
 COMPRESSED_SIGNATURES = (b"\x1f\x8b", b"PK\x03\x04", b"PK\x05\x06", b"\x28\xb5\x2f\xfd",
                          b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"\xfd7zXZ\x00", b"7z\xbc\xaf\x27\x1c", b"BZh")
 
@@ -666,7 +667,9 @@ def checkpoint_score(codec, data, batches):
     return -ranks.count(0), sum(rank >= RANK_TAIL for rank in ranks), sum(map(rank_cost, ranks))
 
 
-def train_lora(codec, prompt, tokens, display, lanes):
+def train_lora(codec, prompt, tokens, display, lanes, *, max_steps=DEFAULT_LORA_STEPS):
+    if type(max_steps) is not int or max_steps <= 0:
+        raise ValueError("LoRA training steps must be a positive integer")
     torch = codec.torch
     hard, anchors, costs, calibration = scan_training_rows(codec, prompt, tokens, lanes, display)
     present = {row[2] for row in hard}
@@ -701,9 +704,10 @@ def train_lora(codec, prompt, tokens, display, lanes):
         batches = prepare_calibration(codec, ids, calibration)
         baseline = best_score = checkpoint_score(codec, best, batches)
         best_step = 0
+        patience = max(48, max_steps * 3 // 8)
         optimizer = torch.optim.AdamW([a, b], lr=0.035)
         initial_loss = None
-        for step in range(1, 129):
+        for step in range(1, max_steps + 1):
             optimizer.zero_grad()
             adjusted = base + (x @ a.T) @ b.T
             target_delta = ((adjusted - base) * selected_target).sum(dim=1)
@@ -715,7 +719,7 @@ def train_lora(codec, prompt, tokens, display, lanes):
                 initial_loss = loss.item()
             loss.backward()
             optimizer.step()
-            if step % 8 == 0:
+            if step % 8 == 0 or step == max_steps:
                 for strength in (1, 0.5):
                     candidate = pack_lora(ids, a, b.detach() * strength)
                     score = checkpoint_score(codec, candidate, batches)
@@ -724,7 +728,7 @@ def train_lora(codec, prompt, tokens, display, lanes):
                 if best_step == step:
                     display.log(f"LoRA step {step}: {-best_score[0]:,}/{len(calibration):,} rank #0,"
                                 f" {best_score[1]:,} ESC")
-                if -best_score[0] == len(tokens) or step - best_step >= 48:
+                if -best_score[0] == len(tokens) or step - best_step >= patience:
                     break
         display.log(f"Rank training loss {initial_loss:.3f} → {loss.item():.3f} after {step} steps")
         display.log(f"Selected step {best_step}: rank #0 {-baseline[0]:,} → {-best_score[0]:,}/{len(calibration):,}"
@@ -820,7 +824,7 @@ def ranker(device):
     return ModelRanker(device)
 
 
-def encode(source, prefix, display, label="Encoding", device="auto"):
+def encode(source, prefix, display, label="Encoding", device="auto", *, lora_steps=DEFAULT_LORA_STEPS):
     text = source.decode("utf-8")
     if not text.startswith(prefix):
         raise ValueError("the input must start with the specified prefix")
@@ -836,7 +840,7 @@ def encode(source, prefix, display, label="Encoding", device="auto"):
     prompt = (codec.tokens(prefix) or [codec.config.eos_token_id])[-RESUME_CONTEXT:]
     lanes = CUDA_BLOCK_BATCH if codec.device == "cuda" else 1
     lanes = min(lanes, (len(tokens) + LORA_CONTEXT - 1) // LORA_CONTEXT)
-    trained = train_lora(codec, prompt, tokens, display, lanes)
+    trained = train_lora(codec, prompt, tokens, display, lanes, max_steps=lora_steps)
     display.log(f"Stored output LoRA: {len(trained)} B")
     display.start(label, len(tokens), f"{codec.hardware} · batch {lanes}")
     ranks = batch_rank_stream(codec, prompt, display, read_lora(codec, trained), len(tokens), lanes, tokens=tokens)
@@ -962,7 +966,7 @@ def file_header(name, mode, mtime, ranked):
     return FILE_MAGIC + header + b"\n"
 
 
-def pack_file(source, prefix, display, device):
+def pack_file(source, prefix, display, device, *, lora_steps=DEFAULT_LORA_STEPS):
     info = regular_file_info(source)
     data = source.read_bytes()
     name = source.name
@@ -976,7 +980,7 @@ def pack_file(source, prefix, display, device):
         display.log(f"Storing original bytes for {name!r}")
         return compress(data, False)
     try:
-        ranked, _, _ = encode(data, prefix, display, f"Encoding {name!r}", device)
+        ranked, _, _ = encode(data, prefix, display, f"Encoding {name!r}", device, lora_steps=lora_steps)
     except (UnicodeDecodeError, UnrankableText) as exc:
         if prefix:
             raise
@@ -1042,6 +1046,8 @@ def directory_output_error(args):
         command.extend(("-l", "0"))
     if args.device != "auto":
         command.extend(("--device", args.device))
+    if args.lora_steps != DEFAULT_LORA_STEPS:
+        command.extend(("--lora-steps", str(args.lora_steps)))
     if str(args.input).startswith("-") or str(corrected).startswith("-"):
         command.append("--")
     command.extend((str(args.input), str(corrected)))
@@ -1062,7 +1068,7 @@ def write_tar_record(stream, raw, start, size):
         size -= len(chunk)
 
 
-def encode_tar(raw, stream, display, device):
+def encode_tar(raw, stream, display, device, *, lora_steps=DEFAULT_LORA_STEPS):
     raw.seek(0)
     size = os.fstat(raw.fileno()).st_size
     position = 0
@@ -1085,7 +1091,8 @@ def encode_tar(raw, stream, display, device):
             raw.seek(start)
             data = raw.read(member.size)
             try:
-                ranked, _, _ = encode(data, "", display, f"Encoding {member.name!r}", device)
+                ranked, _, _ = encode(data, "", display, f"Encoding {member.name!r}", device,
+                                      lora_steps=lora_steps)
             except (UnicodeDecodeError, UnrankableText):
                 continue
             if ranked.startswith(RAW_MAGIC):
@@ -1113,15 +1120,15 @@ def decode_tar(payload, display):
         offset = end
 
 
-def compress_tar_file(raw, destination, header, display, device):
+def compress_tar_file(raw, destination, header, display, device, *, lora_steps=DEFAULT_LORA_STEPS):
     with new_output(destination) as output:
         with zstd_compressor().stream_writer(output, closefd=False) as stream:
             stream.write(header)
-            encode_tar(raw, stream, display, device)
+            encode_tar(raw, stream, display, device, lora_steps=lora_steps)
         return output.tell()
 
 
-def compress_directory(source, destination, level, display, device):
+def compress_directory(source, destination, level, display, device, *, lora_steps=DEFAULT_LORA_STEPS):
     root = source.resolve()
     name = source.name or root.name or "root"
     target = destination.resolve()
@@ -1152,7 +1159,7 @@ def compress_directory(source, destination, level, display, device):
     with TemporaryFile(dir=destination.parent) as raw:
         write_archive(raw)
         header = file_header(tar_name, 0o644, root.stat().st_mtime_ns, True)
-        return compress_tar_file(raw, destination, header, display, device)
+        return compress_tar_file(raw, destination, header, display, device, lora_steps=lora_steps)
 
 
 def unpack_file(inner, output, directory, display):
@@ -1227,7 +1234,8 @@ def run(args, display):
         check_destination(args.output)
     if args.mode == "compress":
         if directory_input:
-            size = compress_directory(args.input, args.output, args.level, display, args.device)
+            size = compress_directory(args.input, args.output, args.level, display, args.device,
+                                      lora_steps=args.lora_steps)
             return f"{args.output} ({size} B)"
         if args.level == 0:
             size = compress_zstd_file(args.input, args.output)
@@ -1239,12 +1247,13 @@ def run(args, display):
                 if args.input.suffix == ".tar" or raw.read(262)[257:262] == b"ustar":
                     header = file_header(args.input.name, info.st_mode, info.st_mtime_ns, True)
                     try:
-                        size = compress_tar_file(raw, args.output, header, display, args.device)
+                        size = compress_tar_file(raw, args.output, header, display, args.device,
+                                                 lora_steps=args.lora_steps)
                     except tarfile.ReadError:
                         pass
                     else:
                         return f"{args.output} ({size} B)"
-        result = pack_file(args.input, args.prefix, display, args.device)
+        result = pack_file(args.input, args.prefix, display, args.device, lora_steps=args.lora_steps)
         write_file(args.output, result)
         return f"{args.output} ({len(result)} B)"
     if args.mode == "decompress":
@@ -1267,12 +1276,20 @@ def run(args, display):
         return destination
     data = args.input.read_bytes()
     if args.mode == "encode":
-        result, count, payload_bytes = encode(data, args.prefix, display, device=args.device)
+        result, count, payload_bytes = encode(data, args.prefix, display, device=args.device,
+                                              lora_steps=args.lora_steps)
         display.log(f"input={len(data)} B, tokens={count}, payload={payload_bytes} B")
     else:
         result = decode(data, display)
     write_file(args.output, result)
     return f"{args.output} ({len(result)} B)"
+
+
+def positive_int(value):
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
 
 
 def main():
@@ -1298,6 +1315,8 @@ def main():
                                  if mode == "compress" else None)
         if mode in ("encode", "compress"):
             command.add_argument("--prefix", default="", help="exact opening text to seed the model")
+            command.add_argument("--lora-steps", type=positive_int, default=DEFAULT_LORA_STEPS, metavar="N",
+                                 help=f"maximum LoRA training steps (default: {DEFAULT_LORA_STEPS})")
             command.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto",
                                  help="inference device (default: CUDA when available)")
             if mode == "compress":
