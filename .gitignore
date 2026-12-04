@@ -1,6 +1,7 @@
 /.venv/
 /.venv-cpu/
 /models/Qwen3.5-0.8B/
+/models/Tiny-LLM/
 __pycache__/
 *.qrank
 *.qrank.zst
