@@ -6,6 +6,7 @@ from bisect import bisect_right
 from collections import Counter, deque
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from datetime import timedelta
+from fractions import Fraction
 from functools import lru_cache
 from hashlib import sha256
 from heapq import heappush, heapreplace
@@ -221,12 +222,13 @@ class Display:
                 f"  ·  LoRA: {self.lora_bytes:,} B  ·  before zstd"
                 f"  ·  #0: {self.rank_hits:,}  ·  ESC: {self.rank_escapes:,}")
 
-    def ratio_checkpoint(self, label, size, source_size, adapter_size, rank_savings=0):
+    def ratio_checkpoint(self, label, size, source_size, adapter_size, rank_savings=0, zero_count=None):
         ratio = size / source_size
         best = min(ratio, self.ratio_points[-1][4]) if self.ratio_points else ratio
-        self.ratio_points.append((label, size, adapter_size, ratio, best, rank_savings))
+        self.ratio_points.append((label, size, adapter_size, ratio, best, rank_savings, zero_count))
+        zeros = f", rank #0 {zero_count:,}" if zero_count is not None else ""
         self.log(f"{label}: {size:,} B ({ratio:.2%}), rank-only savings {rank_savings:+,} B"
-                 f", LoRA {adapter_size:,} B · best {best:.2%}")
+                 f", LoRA {adapter_size:,} B{zeros} · best {best:.2%}")
 
     def ratio_curve(self, column, width=24):
         values = [row[column] for row in self.ratio_points]
@@ -253,10 +255,11 @@ class Display:
             Text(f"Best {initial:.2%} → {best:.2%}   Goal {self.ratio_target:.2%}", style="bold cyan"),
             Text(f"Tried {self.ratio_curve(3, columns)}", style="yellow"),
             Text(f"Best  {self.ratio_curve(4, columns)}", style="cyan"),
-            Text("Trial        Total       Rank saved    LoRA", style="dim", no_wrap=True, overflow="ellipsis"),
+            Text("Trial         #0     Total      Saved     LoRA", style="dim", no_wrap=True, overflow="ellipsis"),
         ]
-        for label, size, adapter_size, _, _, savings in self.ratio_points[-max(1, height - 4):]:
-            rows.append(Text(f"{label:<10} {size:>8,} B   {savings:>+7,} B   {adapter_size:>6,} B",
+        for label, size, adapter_size, _, _, savings, zero_count in self.ratio_points[-max(1, height - 4):]:
+            zeros = f"{zero_count:,}" if zero_count is not None else ""
+            rows.append(Text(f"{label:<11} {zeros:>6} {size:>7,} B {savings:>+6,} B {adapter_size:>6,} B",
                              no_wrap=True, overflow="ellipsis"))
         return Panel(Group(*rows), title="Compression target", border_style="cyan")
 
@@ -604,6 +607,21 @@ class VarintRankReader:
             raise ValueError("trailing varint rank data")
 
 
+class ZeroRankReader:
+    def __init__(self, count):
+        self.remaining = count
+
+    def read(self, vocab_size):
+        if not self.remaining:
+            raise ValueError("too many zero ranks requested")
+        self.remaining -= 1
+        return 0
+
+    def check_end(self):
+        if self.remaining:
+            raise ValueError("unread zero ranks")
+
+
 def lora_features(hidden):
     stride = max(1, hidden.shape[-1] // LORA_FEATURES)
     return hidden[..., ::stride][..., :LORA_FEATURES].contiguous()
@@ -825,6 +843,17 @@ def pack_lora(ids, a, b):
     return bytes(data)
 
 
+def lora_storage_bytes(ids, rank):
+    def width(value):
+        return max(1, (value.bit_length() + 6) // 7)
+
+    rows = len(ids)
+    if not rows:
+        return 0
+    extended = 1 + width(rank) if rank != LORA_RANK or rows > LORA_MAX_ROWS else 0
+    return extended + width(rows) + sum(map(width, ids)) + 8 + rank * (LORA_FEATURES + rows)
+
+
 def cuda_workspace(codec):
     cuda = codec.torch.cuda
     free, _ = cuda.mem_get_info()
@@ -881,7 +910,8 @@ def gated_checkpoint(ids, a, b, rank_gate, row_gate, strength):
     return pack_lora(kept_ids, a[columns], effective[rows][:, columns])
 
 
-def train_lora(codec, tape, ranks, display, previous, *, max_steps=DEFAULT_LORA_STEPS, capacity=None):
+def train_lora(codec, tape, ranks, display, previous, *, max_steps=DEFAULT_LORA_STEPS, capacity=None,
+               byte_budget=None):
     if type(max_steps) is not int or max_steps <= 0:
         raise ValueError("LoRA training steps must be a positive integer")
     torch = codec.torch
@@ -893,8 +923,14 @@ def train_lora(codec, tape, ranks, display, previous, *, max_steps=DEFAULT_LORA_
         return previous
     present = {row[2] for row in hard}
     priority_ids = [token for token, _ in costs.most_common() if token in present]
-    ids = sorted(list(dict.fromkeys(previous_ids + priority_ids))[:row_limit] if capacity else
-                 previous_ids or priority_ids[:row_limit])
+    ids = (list(dict.fromkeys(previous_ids + priority_ids))[:row_limit] if capacity else
+           previous_ids or priority_ids[:row_limit])
+    if byte_budget is not None:
+        while ids and lora_storage_bytes(ids, rank) > byte_budget:
+            ids.pop()
+        if not ids:
+            return previous
+    ids.sort()
     positions = Random(0).sample(range(len(ranks)), min(256, len(ranks)))
     calibration = [(tape.tokens[i], tape.read(i, i + 1)[0]) for i in sorted(positions)]
     a = 0.05 * torch.eye(LORA_FEATURES, device=codec.device)[:rank].clone()
@@ -941,7 +977,7 @@ def train_lora(codec, tape, ranks, display, previous, *, max_steps=DEFAULT_LORA_
         baseline = best_score = checkpoint_score(codec, best, batches, selected)
         sample_scale = 8 * len(calibration) / len(ranks)
         def objective(data, score):
-            return (score[2] + len(data) * sample_scale, score[0], score[1]) if capacity else score
+            return (score[0], score[2] + len(data) * sample_scale, score[1]) if capacity else score
 
         best_objective = objective(best, best_score)
         best_step = 0
@@ -977,6 +1013,8 @@ def train_lora(codec, tape, ranks, display, previous, *, max_steps=DEFAULT_LORA_
             if step % 8 == 0 or step == max_steps:
                 for strength in (1, 0.5):
                     candidate = gated_checkpoint(ids, a, b, rank_gate, row_gate, strength)
+                    if byte_budget is not None and len(candidate) > byte_budget:
+                        continue
                     score = checkpoint_score(codec, candidate, batches, selected)
                     key = objective(candidate, score)
                     if trial_score is None or key < trial_score:
@@ -1085,29 +1123,61 @@ def slim_lora_trial(adapter, tokens, baseline, ranks, byte_budget):
 
 
 def target_rounds(codec, tape, base_ranks, lanes, display, lora_steps, rounds, target, source_size, measure):
+    budget = int(Fraction(str(target)) * source_size)
+    count = len(base_ranks)
     best, best_ranks = b"", base_ranks
     baseline_size = best_size = best_rank_size = measure(best_ranks, best)
-    display.ratio_target = target
-    display.ratio_points.clear()
-    display.ratio_checkpoint("base", best_size, source_size, 0)
-    if not rounds or best_size <= target * source_size:
+    qualified = None
+    qualified_key = (0, float("inf"))
+
+    def consider(data, ranks, size, label, rank_size):
+        nonlocal best, best_ranks, best_size, qualified, qualified_key
+        zeros = ranks.count(0)
+        display.ratio_checkpoint(label, size, source_size, len(data), baseline_size - rank_size, zeros)
+        if size < best_size:
+            best, best_ranks, best_size = data, ranks, size
+        if size <= budget and (-zeros, size) < qualified_key:
+            qualified, qualified_key = (data, ranks), (-zeros, size)
+
+    def finish():
+        if qualified is not None:
+            display.log(f"Selected {-qualified_key[0]:,}/{count:,} rank #0 within {qualified_key[1]:,} B")
+            return qualified
         return best, best_ranks
+
+    display.ratio_target = float(target)
+    display.ratio_points.clear()
+    display.log(f"LoRA budget: {budget:,} B before zstd")
+    consider(best, best_ranks, best_size, "base", best_size)
+    if not rounds:
+        return finish()
     if not any(base_ranks):
         display.log("Every token already ranks first; an adapter cannot improve the rank stream")
-        return best, best_ranks
+        return finish()
+    cheapest_id = min(tape.tokens)
+    if budget < lora_storage_bytes([cheapest_id], 1):
+        display.log("The LoRA budget cannot fit even one rank component and one output row")
+        return finish()
+    capacities = LORA_CAPACITIES if budget >= lora_storage_bytes([cheapest_id], LORA_RANK) else ((1, LORA_MAX_ROWS),)
     working, working_ranks = None, base_ranks
     stalled = 0
     closest_trial = float("inf")
     try:
-        for capacity in LORA_CAPACITIES:
+        for capacity in capacities:
+            if lora_storage_bytes([cheapest_id], capacity[0]) > budget:
+                display.log("The next LoRA rank does not fit the byte budget")
+                break
             previous_size, previous_rank_size, previous_trial = best_size, best_rank_size, closest_trial
+            previous_zeros = qualified_key[0]
             for attempt in range(1, rounds + 1):
-                if best_size <= target * source_size:
-                    return best, best_ranks
+                if qualified_key[0] == -count:
+                    return finish()
                 steps = (lora_steps * attempt + rounds - 1) // rounds
                 label = f"r{capacity[0]}·{steps}"
                 trained = train_lora(codec, tape, working_ranks, display, working, max_steps=steps,
-                                     capacity=capacity)
+                                     capacity=capacity, byte_budget=budget)
+                if trained and len(trained) > budget:
+                    continue
                 fresh = trained and trained != working
                 if fresh:
                     display.start(f"Testing compression · {label}", len(base_ranks), codec.hardware)
@@ -1121,15 +1191,16 @@ def target_rounds(codec, tape, base_ranks, lanes, display, lora_steps, rounds, t
                 if data:
                     closest_trial = min(closest_trial, size)
                 best_rank_size = min(best_rank_size, rank_size)
-                display.ratio_checkpoint(label, size, source_size, len(data), baseline_size - rank_size)
-                if size < best_size:
-                    best, best_ranks, best_size = data, working_ranks, size
-                elif fresh:
+                makes_smaller = size < best_size
+                consider(data, working_ranks, size, label, rank_size)
+                if qualified_key[0] == -count:
+                    return finish()
+                if fresh and not makes_smaller:
                     savings = max(0, baseline_size - rank_size)
                     adapter_cost = max(1, size - rank_size)
-                    byte_budget = len(data) * savings // adapter_cost
+                    byte_budget = min(budget, len(data) * savings // adapter_cost)
                     slim = slim_lora_trial(read_lora(codec, data), tape.tokens, base_ranks, working_ranks, byte_budget)
-                    if not slim or slim == data:
+                    if not slim or slim == data or len(slim) > budget:
                         continue
                     thin_label = f"slim {label}"
                     display.start(f"Testing smaller adapter · {thin_label}", len(base_ranks), codec.hardware)
@@ -1138,13 +1209,11 @@ def target_rounds(codec, tape, base_ranks, lanes, display, lora_steps, rounds, t
                     slim_rank_size = measure(ranks, b"")
                     closest_trial = min(closest_trial, slim_size)
                     best_rank_size = min(best_rank_size, slim_rank_size)
-                    display.ratio_checkpoint(thin_label, slim_size, source_size, len(slim),
-                                             baseline_size - slim_rank_size)
+                    consider(slim, ranks, slim_size, thin_label, slim_rank_size)
                     if slim_size < size:
                         working, working_ranks = slim, ranks
-                    if slim_size < best_size:
-                        best, best_ranks, best_size = slim, ranks, slim_size
-            if best_size < previous_size or (best_rank_size < previous_rank_size and closest_trial < previous_trial):
+            if (best_size < previous_size or qualified_key[0] < previous_zeros
+                    or (best_rank_size < previous_rank_size and closest_trial < previous_trial)):
                 stalled = 0
             else:
                 stalled += 1
@@ -1154,8 +1223,8 @@ def target_rounds(codec, tape, base_ranks, lanes, display, lora_steps, rounds, t
                     break
     except KeyboardInterrupt:
         display.training_interrupted = True
-        display.log("Training interrupted; writing the smallest complete archive found")
-    return best, best_ranks
+        display.log("Training interrupted; writing the best complete candidate found")
+    return finish()
 
 
 def encode_rounds(codec, prompt, tokens, lanes, display, label, lora_steps, rounds, target=None):
@@ -1274,6 +1343,9 @@ def compact_rank_streams(ranks, adapter, prefix, digest, lanes, profile):
         append_rank(header, field)
     body = bytes(header) + compact_profile(profile) + digest + prefix_bytes + adapter
     flags = int(profile is not None)
+    if not any(ranks):
+        yield COMPACT_LORA_MAGIC + bytes([flags | 4]) + body, 0, "all-zero"
+        return
     coded = entropy_ranks(ranks)
     yield COMPACT_LORA_MAGIC + bytes([flags]) + body + coded, len(coded), "rANS"
     varints = bytearray()
@@ -1329,8 +1401,8 @@ def encode_text(source, prefix, display, label, device, lora_steps, batch_size, 
         else:
             lanes //= 2
             display.log(f"CUDA out of memory; retrying with {lanes} blocks per batch")
-    options = [(base_ranks, b"")]
-    if trained:
+    options = [(ranks, trained)] if target_ratio is not None else [(base_ranks, b"")]
+    if trained and target_ratio is None:
         options.append((ranks, trained))
     candidates = (
         (inner, rank_bytes, rank_codec, order, adapter)
@@ -1377,7 +1449,7 @@ def encode(source, prefix, display, label="Encoding", device="auto", *, lora_ste
 
 
 def decode_compact(payload, display, label):
-    if not payload or payload[0] & ~3:
+    if not payload or payload[0] & ~7 or (payload[0] & 6) == 6:
         raise ValueError("invalid compact rank flags")
     flags = payload[0]
     count, offset = read_rank(payload, 1, 1 << 63)
@@ -1386,7 +1458,11 @@ def decode_compact(payload, display, label):
     prefix_size, offset = read_rank(payload, offset, len(payload) + 1)
     max_lanes = min(MAX_BLOCK_BATCH, (count + LORA_CONTEXT - 1) // LORA_CONTEXT)
     end = offset + 48 + prefix_size
-    if not 1 <= lanes <= max_lanes or end + size >= len(payload):
+    rank_start = end + size
+    zero_ranks = bool(flags & 4)
+    if not 1 <= lanes <= max_lanes or not (
+        rank_start == len(payload) if zero_ranks else rank_start < len(payload)
+    ):
         raise ValueError("invalid compact rank header")
     fingerprint = payload[offset:offset + 16]
     digest = payload[offset + 16:offset + 48]
@@ -1395,8 +1471,11 @@ def decode_compact(payload, display, label):
     if compact_profile(codec.profile) != fingerprint:
         raise ValueError("decoding requires the original runtime versions and device profile")
     adapter = read_lora(codec, payload[end:end + size]) if size else None
-    rank_reader = VarintRankReader if flags & 2 else RankEntropyReader
-    reader = rank_reader(payload[end + size:])
+    if zero_ranks:
+        reader = ZeroRankReader(count)
+    else:
+        rank_reader = VarintRankReader if flags & 2 else RankEntropyReader
+        reader = rank_reader(payload[rank_start:])
     prompt = (codec.tokens(prefix) or [codec.config.eos_token_id])[-RESUME_CONTEXT:]
     display.start(label, count, f"{codec.hardware} · batch {lanes}")
     tokens = batch_rank_stream(codec, prompt, display, adapter, count, lanes, reader=reader, contiguous=True)
@@ -1922,7 +2001,7 @@ def nonnegative_int(value):
 
 
 def compression_target(value):
-    ratio = float(value[:-1]) / 100 if value.endswith("%") else float(value)
+    ratio = Fraction(value[:-1]) / 100 if value.endswith("%") else Fraction(value)
     if not 0 < ratio <= 1:
         raise argparse.ArgumentTypeError("target ratio must be in (0, 1] or (0%, 100%]")
     return ratio
