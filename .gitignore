@@ -3,8 +3,12 @@
 /models/Qwen3.5-0.8B/
 /models/Tiny-LLM/
 __pycache__/
+/dist/
+/build/
+/*.egg-info/
 *.qrank
 *.qrank.zst
+*.ztok
 *.tokz
 /*.tokz.decompress
 /tokz.zst

@@ -1,7 +1,0 @@
-torch
-transformers==5.7.0
-huggingface-hub>=1.5,<2
-zstandard>=0.25,<1
-rich>=14,<16
-gguf==0.19.0
-accelerate>=1.0,<2

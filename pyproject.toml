@@ -1,0 +1,31 @@
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14"]
+build-backend = "uv_build"
+
+[project]
+name = "ztok"
+version = "0.1.0"
+description = "Lossless file compression with language model token ranks and zstd"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "torch>=2.10,<2.16",
+    "transformers==5.7.0",
+    "huggingface-hub>=1.5,<2",
+    "rich>=14,<16",
+    "zstandard>=0.25,<1",
+]
+
+[project.scripts]
+ztok = "ztok:main"
+
+[project.urls]
+Repository = "https://github.com/LIghtJUNction/ztok"
+
+[tool.uv.build-backend]
+source-exclude = ["/models", "/*.ztok", "/*.tokz", "/*.zst", "/*.tokz.decompress"]
+
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+default = true

@@ -1,30 +1,22 @@
 #!/usr/bin/env python3
-"""Compress files and directories using Tiny-LLM token ranks and zstd."""
+"""Compress files using Qwen token ranks and zstd."""
 
 import argparse
-from bisect import bisect_left
-from collections import Counter, OrderedDict, deque
+from bisect import bisect_left, bisect_right
+from collections import Counter, OrderedDict, defaultdict, deque
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from datetime import timedelta
 from functools import lru_cache
-from hashlib import file_digest, sha256
+from hashlib import sha256
 from importlib.metadata import version
-from io import BytesIO
 import json
 from math import log2
 import os
 from pathlib import Path
-import posixpath
+import stat
 import sys
-import tarfile
-from tempfile import TemporaryDirectory
 from time import monotonic, strftime
 
-
-if __name__ == "__main__" and sys.prefix == sys.base_prefix:
-    local_python = Path(__file__).resolve().parent / ".venv" / "bin" / "python"
-    if local_python.is_file():
-        os.execv(local_python, [str(local_python), *sys.argv])
 
 from rich.console import Console, Group
 from rich.layout import Layout
@@ -37,17 +29,12 @@ from rich.text import Text
 
 MODEL = "Qwen/Qwen3.5-0.8B"
 REVISION = "2fc06364715b967f1860aea9cf38778875588b17"
-TINY_MODEL = "mradermacher/Tiny-LLM-GGUF"
-TINY_REVISION = "0572b4a71be82815d9d8c6f3901149db680fab79"
-TINY_FILE = "Tiny-LLM.Q3_K_S.gguf"
-TINY_SHA256 = "52908485a095920b83c96b1eebc68482abf9a74b1b0e9d3b9cd15ea73a331a86"
-MODELS_DIR = Path(__file__).resolve().parent / "models"
-MODEL_REVISIONS = {MODEL: REVISION, TINY_MODEL: TINY_REVISION}
-MAGIC = b"QWEN-RANK-1\n"
-ADAPTIVE_MAGIC = b"QWEN-RANK-2\n"
-RAW_MAGIC = b"TOKZ-RAW-1\n"
-ARCHIVE_MAGIC = b"TOKZ-ARCHIVE-1\n"
-RANKED = "TOKZ.rank"
+MODELS_DIR = Path(__file__).resolve().parents[2] / "models"
+MAGIC = b"ZTOK-RANK-1\n"
+ADAPTIVE_MAGIC = b"ZTOK-RANK-2\n"
+EXTREME_MAGIC = b"ZTOK-EXTREME-1\n"
+RAW_MAGIC = b"ZTOK-RAW-1\n"
+FILE_MAGIC = b"ZTOK-FILE-1\n"
 CPU_THREADS = 4
 # These values are part of the adaptive stream format.
 COMMON_TOKENS = 8192
@@ -56,16 +43,43 @@ CANDIDATE_BLOCK = 16
 PREDICTION_BLOCK = 128
 PROBE_TOKENS = 24
 RESUME_CONTEXT = 64
-TINY_CONTEXT_BLOCK = 512
+ADAPTER_BUDGET = 256
+RANK_TAIL = 32
+RANS_SCALE = 12
+RANS_TOTAL = 1 << RANS_SCALE
+RANS_BASE = 1 << 23
 COMPRESSED_SIGNATURES = (b"\x1f\x8b", b"PK\x03\x04", b"PK\x05\x06", b"\x28\xb5\x2f\xfd",
                          b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"\xfd7zXZ\x00", b"7z\xbc\xaf\x27\x1c", b"BZh")
 
 
-def runtime_versions(model):
-    packages = ["torch", "transformers", "tokenizers"]
-    if model == TINY_MODEL:
-        packages.append("gguf")
-    return {name: version(name) for name in packages}
+def runtime_versions():
+    return {name: version(name) for name in ("torch", "transformers", "tokenizers")}
+
+
+def model_directory():
+    from huggingface_hub import snapshot_download, try_to_load_from_cache
+
+    local = MODELS_DIR / "Qwen3.5-0.8B"
+    files = ("config.json", "tokenizer.json", "tokenizer_config.json",
+             "model.safetensors.index.json", "model.safetensors-00001-of-00001.safetensors")
+    if location := os.environ.get("ZTOK_MODEL_DIR"):
+        local = Path(location).expanduser()
+        if all((local / name).is_file() for name in files):
+            return local
+        raise FileNotFoundError(f"{local} does not contain the required {MODEL} files")
+    if all((local / name).is_file() for name in files):
+        return local
+    cached_file = try_to_load_from_cache(MODEL, files[0], revision=REVISION)
+    if isinstance(cached_file, str):
+        cached = Path(cached_file).parent
+        if all((cached / name).is_file() for name in files):
+            return cached
+    print(f"Downloading {MODEL} at {REVISION}…", file=sys.stderr, flush=True)
+    try:
+        return Path(snapshot_download(MODEL, revision=REVISION,
+                                      allow_patterns=["*.json", "*.safetensors", "merges.txt", "LICENSE"]))
+    except Exception as exc:
+        raise RuntimeError(f"could not fetch model {MODEL}: {exc}") from exc
 
 
 class LogStream:
@@ -176,7 +190,7 @@ class Display:
         layout = Layout()
         visible = list(self.logs.copy())[-max(1, height - preview_height - 5):]
         log = Panel(Group(*(Text(line, no_wrap=True, overflow="ellipsis") for line in visible)),
-                    title="tokz · Live log")
+                    title="ztok · Live log")
         sections = [Layout(log)]
         if preview_height:
             panel = Panel(self.render_prediction(preview_height - 3), title="Next-token probabilities")
@@ -214,14 +228,13 @@ class UnrankableText(ValueError):
 
 
 class ModelRanker:
-    def __init__(self, model, device):
+    def __init__(self, device):
         import torch
-        from transformers import AutoTokenizer
+        from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
 
         torch.set_num_threads(CPU_THREADS)
         torch.use_deterministic_algorithms(True)
         self.device = device
-        self.model_id = model
         self.profile = None
         if device == "cuda":
             torch.set_float32_matmul_precision("highest")
@@ -229,35 +242,14 @@ class ModelRanker:
                             "name": torch.cuda.get_device_name()}
         self.hardware = self.profile["name"] if self.profile else "CPU"
         self.torch = torch
-        if model == TINY_MODEL:
-            from transformers import AutoModelForCausalLM
-
-            directory = MODELS_DIR / "Tiny-LLM"
-            weights = directory / TINY_FILE
-            if not weights.is_file():
-                raise FileNotFoundError(f"local model missing: {weights}; see the README for the download command")
-            with weights.open("rb") as source:
-                if file_digest(source, "sha256").hexdigest() != TINY_SHA256:
-                    raise ValueError(f"model checksum mismatch: {weights}")
-            opts = {"gguf_file": TINY_FILE, "local_files_only": True}
-            print(f"Loading Tiny-LLM Q3_K_S on {self.hardware}…", file=sys.stderr, flush=True)
-            self.tokenizer = AutoTokenizer.from_pretrained(directory, **opts)
-            self.model = AutoModelForCausalLM.from_pretrained(
-                directory, dtype=torch.float32, attn_implementation="eager", **opts
-            ).to(device).eval()
-            self.config = self.model.config
-        else:
-            from transformers import Qwen3_5ForConditionalGeneration
-
-            directory = MODELS_DIR / "Qwen3.5-0.8B"
-            source = directory if directory.is_dir() else MODEL
-            opts = {"revision": REVISION, "local_files_only": True}
-            print(f"Loading legacy Qwen3.5-0.8B on {self.hardware}…", file=sys.stderr, flush=True)
-            self.tokenizer = AutoTokenizer.from_pretrained(source, **opts)
-            self.model = Qwen3_5ForConditionalGeneration.from_pretrained(
-                source, dtype=torch.float32, attn_implementation="eager", **opts
-            ).to(device).eval()
-            self.config = self.model.config.text_config
+        directory = model_directory()
+        opts = {"local_files_only": True}
+        print(f"Loading Qwen3.5-0.8B on {self.hardware}…", file=sys.stderr, flush=True)
+        self.tokenizer = AutoTokenizer.from_pretrained(directory, **opts)
+        self.model = Qwen3_5ForConditionalGeneration.from_pretrained(
+            directory, dtype=torch.float32, attn_implementation="eager", **opts
+        ).to(device).eval()
+        self.config = self.model.config.text_config
         self.common_tokens = min(COMMON_TOKENS, self.config.vocab_size // 4)
         self.cache = None
 
@@ -272,14 +264,9 @@ class ModelRanker:
     def start(self, prefix, count):
         self.cache = None
         prompt = self.tokens(prefix) or [self.config.eos_token_id]
-        if self.model_id == TINY_MODEL:
-            return prompt[-(self.config.max_position_embeddings - TINY_CONTEXT_BLOCK + 1):]
         if len(prompt) + max(0, count - 1) > self.config.max_position_embeddings:
             raise UnrankableText("prefix and suffix exceed the model's context length")
         return prompt
-
-    def reset_at(self, position):
-        return self.model_id == TINY_MODEL and position > 0 and position % TINY_CONTEXT_BLOCK == 0
 
     def logits(self, tokens):
         with self.torch.inference_mode():
@@ -370,6 +357,137 @@ def read_rank(stream, offset, vocab_size):
     raise ValueError("invalid token rank")
 
 
+def rank_symbol(rank):
+    return min(rank, RANK_TAIL)
+
+
+def entropy_ranks(ranks):
+    counts = Counter(map(rank_symbol, ranks)) or Counter({0: 1})
+    total = sum(counts.values())
+    frequencies = [counts[symbol] * (RANS_TOTAL - len(counts)) // total + 1
+                   if symbol in counts else 0 for symbol in range(RANK_TAIL + 1)]
+    frequencies[counts.most_common(1)[0][0]] += RANS_TOTAL - sum(frequencies)
+    cdf = [0]
+    header = bytearray()
+    for frequency in frequencies:
+        cdf.append(cdf[-1] + frequency)
+        append_rank(header, frequency)
+    state = RANS_BASE
+    emitted = bytearray()
+    for rank in reversed(ranks):
+        symbol = rank_symbol(rank)
+        frequency = frequencies[symbol]
+        cutoff = ((RANS_BASE >> RANS_SCALE) << 8) * frequency
+        while state >= cutoff:
+            emitted.append(state & 255)
+            state >>= 8
+        state = (state // frequency << RANS_SCALE) + state % frequency + cdf[symbol]
+    emitted.reverse()
+    coded = state.to_bytes(4, "little") + bytes(emitted)
+    append_rank(header, len(coded))
+    tail = bytearray()
+    for rank in ranks:
+        if rank >= RANK_TAIL:
+            append_rank(tail, rank - RANK_TAIL)
+    return bytes(header) + coded + bytes(tail)
+
+
+class RankEntropyReader:
+    def __init__(self, payload):
+        self.cdf = [0]
+        offset = 0
+        for _ in range(RANK_TAIL + 1):
+            frequency, offset = read_rank(payload, offset, RANS_TOTAL + 1)
+            self.cdf.append(self.cdf[-1] + frequency)
+        if self.cdf[-1] != RANS_TOTAL:
+            raise ValueError("invalid entropy rank frequencies")
+        size, offset = read_rank(payload, offset, len(payload) + 1)
+        if size < 4 or offset + size > len(payload):
+            raise ValueError("invalid entropy rank stream length")
+        self.coded = payload[offset:offset + size]
+        self.tail = payload[offset + size:]
+        self.offset, self.tail_offset = 4, 0
+        self.state = int.from_bytes(self.coded[:4], "little")
+        if not RANS_BASE <= self.state < (RANS_BASE << 8):
+            raise ValueError("invalid entropy rank state")
+
+    def read(self, vocab_size):
+        slot = self.state & (RANS_TOTAL - 1)
+        rank = bisect_right(self.cdf, slot) - 1
+        self.state = (self.cdf[rank + 1] - self.cdf[rank]) * (self.state >> RANS_SCALE) + slot - self.cdf[rank]
+        while self.state < RANS_BASE:
+            if self.offset == len(self.coded):
+                raise ValueError("truncated entropy rank stream")
+            self.state = (self.state << 8) | self.coded[self.offset]
+            self.offset += 1
+        if rank == RANK_TAIL:
+            tail, self.tail_offset = read_rank(self.tail, self.tail_offset, vocab_size - RANK_TAIL)
+            rank += tail
+        return rank
+
+    def check_end(self):
+        if self.state != RANS_BASE or self.offset != len(self.coded) or self.tail_offset != len(self.tail):
+            raise ValueError("trailing entropy rank data")
+
+
+def propose_adapter(prompt, tokens):
+    history = deque(prompt[-2:], maxlen=2)
+    followers = defaultdict(Counter)
+    for token in tokens:
+        if len(history) == 2:
+            followers[tuple(history)][token] += 1
+        history.append(token)
+    hints = {}
+    for context, counts in followers.items():
+        token, count = counts.most_common(1)[0]
+        if count >= 3 and count * 2 >= counts.total():
+            hints[context] = token
+    return hints
+
+
+def write_adapter(entries):
+    data = bytearray()
+    for context, token in sorted(entries.items()):
+        for item in (*context, token):
+            append_rank(data, item)
+    return bytes(data)
+
+
+def read_adapter(data, vocab_size):
+    hints = {}
+    offset = 0
+    while offset < len(data):
+        left, offset = read_rank(data, offset, vocab_size)
+        right, offset = read_rank(data, offset, vocab_size)
+        token, offset = read_rank(data, offset, vocab_size)
+        context = (left, right)
+        if context in hints:
+            raise ValueError("duplicate trained context")
+        hints[context] = token
+    return hints
+
+
+def fit_adapter(hints, observations):
+    counts = Counter(rank_symbol(rank) for _, rank, _ in observations)
+    gains = Counter()
+    for context, original, adjusted in observations:
+        if original == adjusted:
+            continue
+        gain = log2((counts[rank_symbol(adjusted)] + 1) / (counts[rank_symbol(original)] + 1))
+        for rank, sign in ((original, 1), (adjusted, -1)):
+            if rank >= RANK_TAIL:
+                gain += sign * 8 * max(1, ((rank - RANK_TAIL).bit_length() + 6) // 7)
+        gains[context] += gain
+    selected = {}
+    size = 0
+    for context, gain in gains.most_common():
+        cost = len(write_adapter({context: hints[context]}))
+        if gain > cost * 8 and size + cost <= ADAPTER_BUDGET:
+            selected[context] = hints[context]
+            size += cost
+    return selected
+
+
 class RankBits:
     """Bit codes for ranks 0, 1, escape, and a gamma-coded tail."""
 
@@ -455,7 +573,7 @@ class Shortlist:
                 self.recent.popitem(last=False)
 
     def refresh(self, position):
-        if self.pending is None or self.codec.reset_at(position):
+        if self.pending is None:
             self.codec.cache = None
             self.pending = list(self.context)
         if position % CANDIDATE_BLOCK == 0:
@@ -569,18 +687,18 @@ def device_for(request):
 
 
 @lru_cache(maxsize=1)
-def ranker(model, device):
-    return ModelRanker(model, device)
+def ranker(device):
+    return ModelRanker(device)
 
 
-def encode(source, prefix, display, label="Encoding", device="auto", full_vocab=False):
+def encode(source, prefix, display, label="Encoding", device="auto", mode="default", score=None):
     text = source.decode("utf-8")
     if not text.startswith(prefix):
         raise ValueError("the input must start with the specified prefix")
-    if not (full_vocab or prefix) and looks_random(source):
+    if not prefix and looks_random(source):
         display.log(f"{label}: skipping the model for high-entropy UTF-8")
         return RAW_MAGIC + sha256(source).hexdigest().encode("ascii") + b"\n" + source, 0, len(source)
-    codec = ranker(TINY_MODEL, device_for(device))
+    codec = ranker(device_for(device))
     suffix = text[len(prefix):]
     tokens = codec.tokens(suffix)
     if codec.text(tokens) != suffix:
@@ -588,9 +706,9 @@ def encode(source, prefix, display, label="Encoding", device="auto", full_vocab=
 
     next_input = codec.start(prefix, len(tokens))
     metadata = {
-        "model": codec.model_id,
-        "revision": MODEL_REVISIONS[codec.model_id],
-        "runtime": runtime_versions(codec.model_id),
+        "model": MODEL,
+        "revision": REVISION,
+        "runtime": runtime_versions(),
         "prefix": prefix,
         "tokens": len(tokens),
         "sha256": sha256(source).hexdigest(),
@@ -598,28 +716,60 @@ def encode(source, prefix, display, label="Encoding", device="auto", full_vocab=
     if codec.profile:
         metadata["device"] = codec.profile
     display.start(label, len(tokens), codec.hardware)
-    if full_vocab:
+
+    def frame(magic, payload, **extra):
+        header = json.dumps(metadata | extra, separators=(",", ":")).encode("ascii")
+        return magic + header + b"\n" + payload, len(tokens), len(payload)
+
+    if mode != "adaptive":
         magic = MAGIC
         payload = bytearray()
-        for position, token in enumerate(tokens):
-            if codec.reset_at(position):
-                codec.cache = None
-                next_input = tokens[position - RESUME_CONTEXT:position]
+        hints = propose_adapter(next_input, tokens) if mode == "extreme" else {}
+        history = deque(next_input[-2:], maxlen=2)
+        observations = []
+        for token in tokens:
             logits = codec.logits(next_input)
             rank = codec.rank(logits, token)
             append_rank(payload, rank)
+            if mode == "extreme":
+                context = tuple(history)
+                hint = hints.get(context)
+                adjusted = rank
+                if hint == token:
+                    adjusted = 0
+                elif hint is not None:
+                    earlier = (logits[hint] > logits[token]) | ((logits[hint] == logits[token]) & (hint < token))
+                    adjusted += not earlier.item()
+                observations.append((context, rank, adjusted))
+                history.append(token)
             display.step(codec, logits, token, rank)
             next_input = [token]
+        ordinary = frame(magic, payload)
+        if mode != "extreme":
+            return ordinary
+        learned = fit_adapter(hints, observations)
+        adapter = write_adapter(learned)
+        baseline = entropy_ranks([rank for _, rank, _ in observations])
+        candidates = [ordinary, frame(EXTREME_MAGIC, baseline, adapter_bytes=0)]
+        if adapter:
+            adapted = entropy_ranks([adjusted if context in learned else rank
+                                     for context, rank, adjusted in observations])
+            candidates.append(frame(EXTREME_MAGIC, adapter + adapted, adapter_bytes=len(adapter)))
+        if score is None:
+            compressor = zstd_compressor()
+            score = lambda data: len(compressor.compress(data))
+        selected = min(candidates, key=lambda item: score(item[0]))
+        adapter_kept = len(adapter) if len(candidates) == 3 and selected is candidates[-1] else 0
+        display.log(f"Extreme: tested a {len(adapter)} B trained adapter; kept {adapter_kept} B")
+        return selected
     else:
         magic = ADAPTIVE_MAGIC
         active_counts, ranks, direct, escape_count = encode_adaptive(codec, next_input, tokens, display)
-        metadata["rank_bytes"] = len(ranks)
         active = sum(active_counts)
         display.log(f"Shortlist: {active - escape_count} hits, {escape_count} escapes, "
                     f"{len(tokens) - active} skipped tokens; {len(ranks)} B ranks, {len(direct)} B raw IDs")
         payload = active_counts + ranks + direct
-    header = json.dumps(metadata, separators=(",", ":")).encode("ascii")
-    return magic + header + b"\n" + payload, len(tokens), len(payload)
+        return frame(magic, payload, rank_bytes=len(ranks))
 
 
 def decode(inner, display, label="Decoding"):
@@ -630,6 +780,8 @@ def decode(inner, display, label="Decoding"):
         return source
     if inner.startswith(ADAPTIVE_MAGIC):
         magic = ADAPTIVE_MAGIC
+    elif inner.startswith(EXTREME_MAGIC):
+        magic = EXTREME_MAGIC
     elif inner.startswith(MAGIC):
         magic = MAGIC
     else:
@@ -657,20 +809,24 @@ def decode(inner, display, label="Decoding"):
         ):
             raise ValueError("invalid prediction block lengths")
         ranks = ranks[block_count:]
+    elif magic == EXTREME_MAGIC:
+        adapter_size = metadata.get("adapter_bytes")
+        if type(adapter_size) is not int or not 0 <= adapter_size <= min(ADAPTER_BUDGET, len(ranks)):
+            raise ValueError("invalid trained adapter size")
     elif count > len(ranks):
         raise ValueError("invalid token count")
     if not isinstance(digest, str) or len(digest) != 64:
         raise ValueError("invalid original text checksum")
     model = metadata.get("model")
-    if not isinstance(model, str) or model not in MODEL_REVISIONS or metadata.get("revision") != MODEL_REVISIONS[model]:
+    if model != MODEL or metadata.get("revision") != REVISION:
         raise ValueError("unsupported model revision")
-    if metadata.get("runtime") != runtime_versions(model):
+    if metadata.get("runtime") != runtime_versions():
         raise ValueError(f"decoding requires the encoder's runtime versions: {metadata.get('runtime')}")
 
     profile = metadata.get("device")
     if profile is not None and (not isinstance(profile, dict) or profile.get("type") != "cuda"):
         raise ValueError("unsupported inference device in the archive")
-    codec = ranker(model, device_for("cuda" if profile else "cpu"))
+    codec = ranker(device_for("cuda" if profile else "cpu"))
     if profile != codec.profile:
         raise ValueError(f"decoding requires the encoder's device profile: {profile}")
     next_input = codec.start(prefix, count)
@@ -680,33 +836,38 @@ def decode(inner, display, label="Decoding"):
     else:
         tokens = []
         offset = 0
-        for position in range(count):
-            if codec.reset_at(position):
-                codec.cache = None
-                next_input = tokens[-RESUME_CONTEXT:]
-            rank, offset = read_rank(ranks, offset, codec.config.vocab_size)
+        entropy = None
+        if magic == EXTREME_MAGIC:
+            entropy = RankEntropyReader(ranks[adapter_size:])
+            hints = read_adapter(ranks[:adapter_size], codec.config.vocab_size)
+            history = deque(next_input[-2:], maxlen=2)
+        for _ in range(count):
+            if entropy is None:
+                rank, offset = read_rank(ranks, offset, codec.config.vocab_size)
+            else:
+                rank = entropy.read(codec.config.vocab_size)
             logits = codec.logits(next_input)
-            token = codec.token_at_rank(logits, rank)
+            hint = hints.get(tuple(history)) if entropy is not None else None
+            if hint is None:
+                token = codec.token_at_rank(logits, rank)
+            elif rank == 0:
+                token = hint
+            else:
+                original = rank - 1 if rank <= codec.rank(logits, hint) else rank
+                token = codec.token_at_rank(logits, original)
+            if entropy is not None:
+                history.append(token)
             display.step(codec, logits, token, rank)
             tokens.append(token)
             next_input = [token]
-        if offset != len(ranks):
+        if entropy is not None:
+            entropy.check_end()
+        elif offset != len(ranks):
             raise ValueError("trailing bytes in rank stream")
     source = (prefix + codec.text(tokens)).encode("utf-8")
     if sha256(source).hexdigest() != digest:
         raise ValueError("decoded text checksum mismatch")
     return source
-
-
-def check_link(entry, root):
-    if entry.issym():
-        target = posixpath.join(posixpath.dirname(entry.name), entry.linkname)
-    elif entry.islnk():
-        target = entry.linkname
-    else:
-        return
-    if posixpath.normpath(target).split("/", 1)[0] != root:
-        raise ValueError(f"link points outside the archived directory: {entry.name}")
 
 
 def looks_random(data):
@@ -727,58 +888,46 @@ def looks_random(data):
     return True
 
 
-def model_saves_space(data, encoded):
+def zstd_compressor():
     import zstandard
 
-    compressor = zstandard.ZstdCompressor(level=3, write_checksum=True)
-    return len(compressor.compress(encoded)) < len(compressor.compress(data))
+    return zstandard.ZstdCompressor(level=3, write_checksum=True)
 
 
-def add_entry(archive, source, name, display, device, full_vocab, prefix=""):
-    entry = archive.gettarinfo(str(source), name)
-    if entry is None or not (entry.isfile() or entry.isdir() or entry.issym() or entry.islnk()):
-        raise ValueError(f"unsupported file type: {source}")
-    check_link(entry, name.split("/", 1)[0])
-    if entry.isfile():
-        data = source.read_bytes()
-        skip_model = not (full_vocab or prefix) and data.startswith(COMPRESSED_SIGNATURES)
-        if skip_model:
-            display.log(f"Skipping the model for {name!r}: compressed format")
-        elif data or prefix:
-            try:
-                encoded, _, _ = encode(data, prefix, display, f"Encoding {name!r}", device, full_vocab)
-                if not encoded.startswith(RAW_MAGIC):
-                    if full_vocab or prefix or model_saves_space(data, encoded):
-                        data = encoded
-                        entry.pax_headers[RANKED] = "1"
-                    else:
-                        display.log(f"Storing original bytes for {name!r}: model stream did not reduce zstd size")
-            except (UnicodeDecodeError, UnrankableText) as exc:
-                if prefix:
-                    raise
-                display.log(f"Skipping the model for {name!r}: {exc}")
-        entry.size = len(data)
-        archive.addfile(entry, BytesIO(data))
-    else:
-        archive.addfile(entry)
-    if entry.isdir():
-        for child in sorted(source.iterdir()):
-            add_entry(archive, child, f"{name}/{child.name}", display, device, full_vocab)
+def pack_file(source, prefix, display, device, mode):
+    if source.is_dir():
+        raise ValueError("ztok compresses one file. Use tar to archive a directory first.")
+    info = source.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"input must be a regular file: {source}")
+    data = source.read_bytes()
+    name = source.name
+    compressor = zstd_compressor()
 
+    def compress(data, ranked):
+        header = json.dumps([name, info.st_mode & 0o777, info.st_mtime_ns, ranked],
+                            separators=(",", ":")).encode("ascii")
+        return compressor.compress(FILE_MAGIC + header + b"\n" + data)
 
-def pack(source, prefix, display, device, full_vocab):
-    if source.is_symlink() or not (source.is_file() or source.is_dir()):
-        raise ValueError(f"input must be a regular file or directory: {source}")
-    if prefix and source.is_dir():
-        raise ValueError("--prefix requires a single UTF-8 file")
-    # Preserve the user-visible root name, including when the argument is '.'.
-    name = source.resolve().name if source.name in ("", "..") else source.name
-    if not name:
-        raise ValueError("input directory needs a name")
-    buffer = BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as archive:
-        add_entry(archive, source, name, display, device, full_vocab, prefix)
-    return ARCHIVE_MAGIC + buffer.getvalue()
+    archived = data.startswith(COMPRESSED_SIGNATURES) or data[257:262] == b"ustar"
+    if not prefix and (not data or archived):
+        display.log(f"Storing original bytes for {name!r}")
+        return compress(data, False)
+    try:
+        ranked, _, _ = encode(data, prefix, display, f"Encoding {name!r}", device, mode,
+                              score=lambda candidate: len(compress(candidate, True)))
+    except (UnicodeDecodeError, UnrankableText) as exc:
+        if prefix:
+            raise
+        display.log(f"Skipping the model for {name!r}: {exc}")
+        return compress(data, False)
+    plain = compress(data, False)
+    if not ranked.startswith(RAW_MAGIC):
+        compressed = compress(ranked, True)
+        if prefix or len(compressed) < len(plain):
+            return compressed
+        display.log(f"Storing original bytes for {name!r}: model stream did not reduce archive size")
+    return plain
 
 
 def check_destination(path):
@@ -786,78 +935,36 @@ def check_destination(path):
         raise FileExistsError(f"output already exists: {path}")
 
 
-def write_file(path, content):
+def write_file(path, content, mode=None, mtime=None):
     with path.open("xb") as output:
         try:
             output.write(content)
             output.flush()
+            if mode is not None:
+                os.fchmod(output.fileno(), mode)
+            if mtime is not None:
+                os.utime(output.fileno(), ns=(mtime, mtime))
         except (OSError, KeyboardInterrupt):
             path.unlink()
             raise
 
 
-def unpack(inner, output, directory, display):
-    restored = BytesIO()
-    root = None
-    members = {}
-    with (
-        tarfile.open(fileobj=BytesIO(inner[len(ARCHIVE_MAGIC):]), mode="r:") as archive,
-        tarfile.open(fileobj=restored, mode="w", format=tarfile.PAX_FORMAT) as decoded,
-    ):
-        for entry in archive:
-            parts = entry.name.split("/")
-            if any(part in ("", ".", "..") for part in parts) or entry.name in members:
-                raise ValueError(f"invalid archive path: {entry.name}")
-            if root is None:
-                if len(parts) != 1 or not (entry.isdir() or entry.isfile()):
-                    raise ValueError("archive needs a file or directory root")
-                root = entry.name
-                destination = output or (directory / root)
-                check_destination(destination)
-            if parts[0] != root or (len(parts) > 1 and members.get("/".join(parts[:-1])) != "dir"):
-                raise ValueError(f"unexpected archive path: {entry.name}")
-            if not (entry.isfile() or entry.isdir() or entry.issym() or entry.islnk()):
-                raise ValueError(f"unsupported archive entry: {entry.name}")
-            check_link(entry, root)
-            if entry.islnk() and members.get(entry.linkname) != "file":
-                raise ValueError(f"invalid hard link: {entry.name}")
-            members[entry.name] = "dir" if entry.isdir() else "file" if entry.isfile() else "link"
-            payload = archive.extractfile(entry) if entry.isfile() else None
-            if RANKED in entry.pax_headers:
-                if payload is None or entry.pax_headers[RANKED] != "1":
-                    raise ValueError(f"invalid rank encoding: {entry.name}")
-                text = decode(payload.read(), display, f"Decoding {entry.name!r}")
-                entry.size = len(text)
-                entry.pax_headers.pop(RANKED)
-                entry.pax_headers.pop("size", None)
-                payload = BytesIO(text)
-            decoded.addfile(entry, payload)
-    if root is None:
-        raise ValueError("empty tokz archive")
-
-    if directory is not None:
+def unpack_file(inner, output, directory, display):
+    header, separator, payload = inner[len(FILE_MAGIC):].partition(b"\n")
+    metadata = json.loads(header)
+    if not separator or not isinstance(metadata, list) or len(metadata) != 4:
+        raise ValueError("invalid file header")
+    name, mode, mtime, ranked = metadata
+    if (not isinstance(name, str) or name in ("", ".", "..") or "/" in name or "\0" in name
+            or type(mode) is not int or not 0 <= mode <= 0o777
+            or type(mtime) is not int or type(ranked) is not bool):
+        raise ValueError("invalid archived file metadata")
+    destination = output or (directory / name)
+    check_destination(destination)
+    data = decode(payload, display, f"Decoding {name!r}") if ranked else payload
+    if output is None:
         directory.mkdir(parents=True, exist_ok=True)
-    display.start("Restoring files")
-    restored.seek(0)
-    with TemporaryDirectory(dir=destination.parent) as scratch:
-        with tarfile.open(fileobj=restored, mode="r:", errorlevel=2) as decoded:
-            decoded.extractall(scratch, filter="data")
-        extracted = Path(scratch) / root
-        extracted_root = extracted.resolve()
-        for name, kind in members.items():
-            link = Path(scratch) / name
-            if kind == "link" and link.is_symlink() and not link.resolve().is_relative_to(extracted_root):
-                raise ValueError(f"link points outside the archived directory: {name}")
-        if extracted.is_dir():
-            destination.mkdir()
-            try:
-                extracted.rename(destination)
-            except (OSError, KeyboardInterrupt):
-                if extracted.exists():
-                    destination.rmdir()
-                raise
-        else:
-            os.link(extracted, destination)
+    write_file(destination, data, mode, mtime)
     return destination
 
 
@@ -880,32 +987,21 @@ def run(args, display):
             raise ValueError("choose an output path or --dir")
         check_destination(args.output)
     if args.mode == "compress":
-        import zstandard
-
         display.start(f"Reading {str(args.input)!r}")
-        inner = pack(args.input, args.prefix, display, args.device, args.full_vocab)
-        display.start("Compressing the inner archive with zstd")
-        result = zstandard.ZstdCompressor(level=3, write_checksum=True).compress(inner)
+        result = pack_file(args.input, args.prefix, display, args.device, args.strategy)
         write_file(args.output, result)
         return f"{args.output} ({len(result)} B)"
     if args.mode == "decompress":
         display.start("Removing the zstd layer")
         inner = unzip_frame(args.input.read_bytes())
         directory = args.dir or Path.cwd()
-        if inner.startswith(ARCHIVE_MAGIC):
-            return unpack(inner, args.output, directory if args.output is None else None, display)
-        name = args.input.name.removesuffix(".zst").removesuffix(".qrank")
-        destination = args.output or (directory / name)
-        check_destination(destination)
-        result = decode(inner, display)
-        if args.dir is not None:
-            directory.mkdir(parents=True, exist_ok=True)
-        write_file(destination, result)
-        return destination
+        if not inner.startswith(FILE_MAGIC):
+            raise ValueError("unrecognized ztok archive")
+        return unpack_file(inner, args.output, directory, display)
     data = args.input.read_bytes()
     if args.mode == "encode":
         result, count, payload_bytes = encode(data, args.prefix, display, device=args.device,
-                                              full_vocab=args.full_vocab)
+                                              mode=args.strategy)
         display.log(f"input={len(data)} B, tokens={count}, payload={payload_bytes} B")
     else:
         result = decode(data, display)
@@ -919,7 +1015,7 @@ def main():
     for mode, aliases, help_text in (
         ("encode", [], "write a raw model rank stream from UTF-8 text"),
         ("decode", [], "restore UTF-8 text from a raw model rank stream"),
-        ("compress", ["c"], "compress a file or directory to the specified output"),
+        ("compress", ["c"], "compress a single file to the specified output"),
         ("decompress", ["d"], "restore an archive using its original name"),
     ):
         command = commands.add_parser(mode, aliases=aliases, help=help_text)
@@ -934,8 +1030,14 @@ def main():
             command.add_argument("--prefix", default="", help="exact opening text to seed the model")
             command.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto",
                                  help="inference device (default: CUDA when available)")
-            command.add_argument("--full-vocab", action="store_true",
-                                 help="encode using the original full-vocabulary rank stream")
+            strategy = command.add_mutually_exclusive_group()
+            command.set_defaults(strategy="default")
+            strategy.add_argument("--full-vocab", dest="strategy", action="store_const", const="default",
+                                  help="use ordinary full-vocabulary ranking (default)")
+            strategy.add_argument("--adaptive", dest="strategy", action="store_const", const="adaptive",
+                                  help="use an adaptive shortlist with block-level prediction skips")
+            strategy.add_argument("--extreme", dest="strategy", action="store_const", const="extreme",
+                                  help="try entropy-coded ranks and a trained per-file adapter")
 
     args = parser.parse_args()
     try:
@@ -943,8 +1045,8 @@ def main():
             result = run(args, display)
         print(result)
     except KeyboardInterrupt:
-        parser.exit(130, "tokz: interrupted\n")
-    except (ImportError, OSError, RuntimeError, ValueError, tarfile.TarError) as exc:
+        parser.exit(130, "ztok: interrupted\n")
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"error: {exc}\n")
 
 
