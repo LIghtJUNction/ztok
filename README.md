@@ -44,7 +44,7 @@ uv run ztok compress input.txt input.txt.zst -l 0
 uv run ztok decompress input.txt.zst restored.txt -l 0
 ```
 
-LoRA 冻结基础模型，先扫描全文件的 token 排名，优先训练排名靠后、编码开销高的 token，并抽样保留部分已排第 0 的样本。训练目标是让真实 token 得分超过最强候选。归档保存量化为 int8 的两个因子、缩放值和目标 token ID。解压读取这些参数，对同一个基础模型施加增量。
+LoRA 冻结基础模型，先扫描全文件的 token 排名，优先训练排名靠后、编码开销高的 token，并抽样保留部分已排第 0 的样本。损失同时关注真实 token 与第 1 个对手、前 32 个对手及 ESC 边界的分差。训练最多 128 步，每 8 步用抽样 token 检查量化后的排名，优先选择第 0 名最多、且 ESC 不高于基础模型的检查点。归档保存量化为 int8 的两个因子、缩放值和目标 token ID。解压读取这些参数，对同一个基础模型施加增量。
 
 文本成功完成 Qwen 编码后，ztok 保留 LoRA 和排名流，归档大小可能超过原文件。
 

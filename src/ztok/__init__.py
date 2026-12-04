@@ -585,9 +585,10 @@ def rank_cost(rank):
 
 def scan_training_rows(codec, prompt, tokens, lanes, display):
     torch = codec.torch
-    hard, anchors = [], []
+    hard, anchors, calibration = [], [], []
     costs = Counter()
     rng = Random(0)
+    calibration_positions = set(rng.sample(range(len(tokens)), min(256, len(tokens))))
     hits = escapes = 0
     display.start("Scanning token ranks for LoRA", len(tokens), codec.hardware)
     for starts in block_batches(len(tokens), lanes):
@@ -604,6 +605,8 @@ def scan_training_rows(codec, prompt, tokens, lanes, display):
                     ranks = codec.batch_ranks(codec.model.lm_head(inputs), targets)
                 for offset, (rank, token) in enumerate(zip(ranks, targets)):
                     position = start + left + offset
+                    if position in calibration_positions:
+                        calibration.append((token, inputs[offset].clone()))
                     if rank:
                         cost = rank_cost(rank)
                         costs[token] += cost
@@ -623,18 +626,56 @@ def scan_training_rows(codec, prompt, tokens, lanes, display):
                 display.advance(len(targets))
     codec.cache = None
     display.log(f"Base model scan: {hits:,}/{len(tokens):,} rank #0, {escapes:,} ESC")
-    return hard, anchors, costs
+    return hard, anchors, costs, calibration
+
+
+def pack_lora(ids, a, b):
+    data = bytearray()
+    append_rank(data, len(ids))
+    for token in ids:
+        append_rank(data, token)
+    factors = [matrix.detach() for matrix in (a, b)]
+    scales = [max(matrix.abs().max().item() / 127, 1e-8) for matrix in factors]
+    data.extend(pack("<ff", *scales))
+    for matrix, scale in zip(factors, scales):
+        data.extend((matrix / scale).round().clamp(-127, 127).char().cpu().numpy().tobytes())
+    return bytes(data)
+
+
+def prepare_calibration(codec, ids, calibration):
+    torch = codec.torch
+    selected = torch.tensor(ids, device=codec.device)
+    batches = []
+    with torch.no_grad():
+        for left in range(0, len(calibration), 64):
+            batch = calibration[left:left + 64]
+            tokens, states = zip(*batch)
+            hidden = torch.stack(states)
+            scores = codec.model.lm_head(hidden)
+            batches.append((tokens, lora_features(hidden), scores, scores[:, selected]))
+    return batches
+
+
+def checkpoint_score(codec, data, batches):
+    adapter = read_lora(codec, data)
+    ranks = []
+    with codec.torch.no_grad():
+        for tokens, features, scores, base in batches:
+            scores[:, adapter.ids] = base + (features @ adapter.a.T) @ adapter.b.T
+            ranks.extend(codec.batch_ranks(scores, tokens))
+    return -ranks.count(0), sum(rank >= RANK_TAIL for rank in ranks), sum(map(rank_cost, ranks))
 
 
 def train_lora(codec, prompt, tokens, display, lanes):
     torch = codec.torch
-    hard, anchors, costs = scan_training_rows(codec, prompt, tokens, lanes, display)
+    hard, anchors, costs, calibration = scan_training_rows(codec, prompt, tokens, lanes, display)
     present = {row[2] for row in hard}
     priority_ids = [token for token, _ in costs.most_common() if token in present]
     ids = sorted(priority_ids[:LORA_MAX_ROWS]) or [tokens[0]]
     rank = LORA_RANK
     a = (0.05 * torch.eye(LORA_FEATURES, device=codec.device)[:rank]).requires_grad_()
     b = torch.zeros((len(ids), rank), device=codec.device, requires_grad=True)
+    best = pack_lora(ids, a, b)
     if hard:
         columns = {token: index for index, token in enumerate(ids)}
         selected = torch.tensor(ids, device=codec.device)
@@ -652,34 +693,45 @@ def train_lora(codec, prompt, tokens, display, lanes):
                 bases.append(scores[:, selected])
                 scores[:, selected] = -torch.inf
                 scores.scatter_(1, lookup, -torch.inf)
-                outside.append(scores.amax(dim=1))
+                outside.append(scores.topk(RANK_TAIL, dim=1, sorted=False).values)
         x, base, rivals, targets = map(torch.cat, (features, bases, outside, originals))
         target_cols = torch.tensor([columns.get(row[2], -1) for row in samples], device=codec.device)
         selected_target = target_cols[:, None] == torch.arange(len(ids), device=codec.device)
         weights = torch.tensor([1 + row[0] / 8 if row[0] else 8 for row in samples], device=codec.device)
+        batches = prepare_calibration(codec, ids, calibration)
+        baseline = best_score = checkpoint_score(codec, best, batches)
+        best_step = 0
         optimizer = torch.optim.AdamW([a, b], lr=0.035)
         initial_loss = None
-        for _ in range(32):
+        for step in range(1, 129):
             optimizer.zero_grad()
             adjusted = base + (x @ a.T) @ b.T
             target_delta = ((adjusted - base) * selected_target).sum(dim=1)
-            best_rival = torch.maximum(rivals, adjusted.masked_fill(selected_target, -torch.inf).amax(dim=1))
-            loss = (torch.nn.functional.softplus(best_rival - targets - target_delta) * weights).mean()
+            competitors = torch.cat((rivals, adjusted.masked_fill(selected_target, -torch.inf)), dim=1)
+            strongest = competitors.topk(RANK_TAIL, dim=1).values
+            margins = torch.nn.functional.softplus(strongest - (targets + target_delta)[:, None])
+            loss = ((2 * margins[:, 0] + margins.mean(dim=1) + margins[:, -1]) * weights).mean()
             if initial_loss is None:
                 initial_loss = loss.item()
             loss.backward()
             optimizer.step()
-        display.log(f"Rank-0 training loss {initial_loss:.3f} → {loss.item():.3f}")
-    data = bytearray()
-    append_rank(data, len(ids))
-    for token in ids:
-        append_rank(data, token)
-    factors = [matrix.detach() for matrix in (a, b)]
-    scales = [max(matrix.abs().max().item() / 127, 1e-8) for matrix in factors]
-    data.extend(pack("<ff", *scales))
-    for matrix, scale in zip(factors, scales):
-        data.extend((matrix / scale).round().clamp(-127, 127).to(torch.int8).cpu().numpy().tobytes())
-    return bytes(data)
+            if step % 8 == 0:
+                for strength in (1, 0.5):
+                    candidate = pack_lora(ids, a, b.detach() * strength)
+                    score = checkpoint_score(codec, candidate, batches)
+                    if score[1] <= baseline[1] and score < best_score:
+                        best, best_score, best_step = candidate, score, step
+                if best_step == step:
+                    display.log(f"LoRA step {step}: {-best_score[0]:,}/{len(calibration):,} rank #0,"
+                                f" {best_score[1]:,} ESC")
+                if -best_score[0] == len(tokens) or step - best_step >= 48:
+                    break
+        display.log(f"Rank training loss {initial_loss:.3f} → {loss.item():.3f} after {step} steps")
+        display.log(f"Selected step {best_step}: rank #0 {-baseline[0]:,} → {-best_score[0]:,}/{len(calibration):,}"
+                    f", ESC {baseline[1]:,} → {best_score[1]:,}")
+        if best_step == 0:
+            return pack_lora(ids[:1], a, torch.zeros_like(b[:1]))
+    return best
 
 
 def batch_rank_stream(codec, prompt, display, adapter, count, lanes, *, tokens=None, reader=None):
