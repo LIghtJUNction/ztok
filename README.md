@@ -22,7 +22,9 @@ tar -xf folder.tar
 
 压缩目录时，输出后缀必须包含 `.tar`，例如 `folder.tar.ztok` 或 `folder.tar.zst`。写漏时，ztok 会报错并给出可复制的修正命令。`.tar.ztok` 默认逐个检查 tar 成员，适合的文本文件分别用 Qwen 和即时 LoRA 编码，再用 zstd 压缩。
 
-`ztok c folder/ folder.tar.zst` 自动走 zstd。它优先复用输出旁已有的 `folder.tar`，其次检查源目录旁的同名 tar；找不到时直接把新生成的 tar 数据流交给 zstd。复用时压缩的是已有 tar 的内容。
+`ztok c folder/ folder.tar.zst` 自动走 zstd。它优先复用输出旁已有的 `folder.tar`，其次检查源目录旁的同名 tar。已有 tar 含非文本成员时，ztok 会重新生成过滤后的 tar 数据流。
+
+目录归档默认只纳入 UTF-8 文本文件，排除 `.pyc` 等二进制，并保留目录结构。显式传入单个文件时仍按该文件处理。带目标比例时，完成后会单独报告整个过滤后 tar 的实际压缩比例。
 
 如果输出名以 `.tar` 结尾，`ztok c folder/ folder.tar` 直接生成标准 tar 并退出，跳过 Qwen 和 zstd。可以直接用 `tar -xf folder.tar` 解包。
 
@@ -48,7 +50,7 @@ uv run ztok d input.txt.zst restored.txt
 
 ztok 在第一遍编码时缓存冻结模型的隐藏状态。每轮 LoRA 训练按当前排名挑选异常点和已排第 0 的样本，再复用缓存重算输出层排名。默认训练两轮，每轮最多 128 步。每 8 步和达到上限时检查量化后的排名；连续多次检查都没有改善时，本轮会提前停止。
 
-`--lora-rounds N` 调整训练轮数，`--lora-steps N` 调整每轮的步数上限。例如 `ztok c input.txt input.ztok --lora-rounds 4 --lora-steps 64`。设 `--lora-rounds 0` 即可用基础模型编码。小于 1 KiB 的文件直接用基础模型。归档只保存最终采用的一份适配器。大文件的隐藏状态缓存会自动使用系统临时目录，并在编码结束后清理。
+`--lora-rounds N` 调整训练轮数，`--lora-steps N` 调整每轮的步数上限。例如 `ztok c input.txt input.ztok --lora-rounds 4 --lora-steps 64`。设 `--lora-rounds 0` 即可用基础模型编码。小于 1 KiB 的文本跳过 LoRA 训练，基础模型仍优先使用可用的 CUDA。归档只保存最终采用的一份适配器。大文件的隐藏状态缓存会自动使用系统临时目录，并在编码结束后清理。
 
 `--target-ratio 30%` 表示归档目标为原文件大小的 30%，并把 LoRA 在进入 zstd 前的大小限制在同一预算内。ztok 在预算内逐级增加容量，在达标的候选中优先保留零排名最多的一份。排名全为 0 时只保存 token 数，排名流占 0 字节。没有候选达标时，保留实测最小的归档。
 

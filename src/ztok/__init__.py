@@ -3,6 +3,7 @@
 
 import argparse
 from bisect import bisect_right
+from codecs import getincrementaldecoder
 from collections import Counter, deque
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from datetime import timedelta
@@ -14,7 +15,7 @@ from importlib.metadata import version
 import json
 from math import isfinite, log, log2
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from random import Random
 import re
 from shutil import disk_usage
@@ -49,6 +50,7 @@ HASH_MAGIC = b"ZTOK-HASH-1\n"
 HASH_TAG = b"sha256:"
 HASH_MARKER = b"sha256:<>"
 HASH_PATTERN = re.compile(rb"sha256:([0-9a-f]{64})(?![0-9A-Fa-f])")
+NON_TEXT_CONTROLS = re.compile(rb"[\x00-\x08\x0e-\x1f\x7f]")
 RAW_MAGIC = b"ZTOK-RAW-1\n"
 FILE_MAGIC = b"ZTOK-FILE-1\n"
 TAR_MAGIC = b"ZTOK-TAR-1\n"
@@ -144,6 +146,7 @@ class Display:
         self.ratio_target = None
         self.ratio_points = []
         self.training_interrupted = False
+        self.archive_summary = None
         self.stack = ExitStack()
 
     def __enter__(self):
@@ -1805,7 +1808,46 @@ def compress_tar_file(raw, destination, header, display, device, *, lora_steps=D
             stream.write(header)
             encode_tar(raw, stream, display, device, lora_steps=lora_steps, lora_rounds=lora_rounds,
                        batch_size=batch_size, target_ratio=target_ratio)
-        return output.tell()
+        written = output.tell()
+    if target_ratio is not None and (original := os.fstat(raw.fileno()).st_size):
+        ratio = written / original
+        status = "reached" if written <= target_ratio * original else "above target"
+        display.archive_summary = (
+            f"Whole tar: {written:,}/{original:,} B ({ratio:.2%}), target {float(target_ratio):.2%} ({status})"
+        )
+        display.log(display.archive_summary)
+    return written
+
+
+def is_text_stream(source):
+    decoder = getincrementaldecoder("utf-8")()
+    try:
+        while chunk := source.read(64 * 1024):
+            if NON_TEXT_CONTROLS.search(chunk):
+                return False
+            decoder.decode(chunk)
+        decoder.decode(b"", final=True)
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def is_text_tar(path):
+    included = set()
+    with tarfile.open(path, mode="r:") as archive:
+        for member in archive:
+            if member.isdir() or member.issym():
+                continue
+            if member.islnk() and member.linkname in included:
+                included.add(member.name)
+                continue
+            if not member.isfile() or member.sparse is not None:
+                return False
+            with archive.extractfile(member) as source:
+                if not is_text_stream(source):
+                    return False
+            included.add(member.name)
+    return True
 
 
 def compress_directory(source, destination, level, display, device, *, lora_steps=DEFAULT_LORA_STEPS,
@@ -1819,9 +1861,10 @@ def compress_directory(source, destination, level, display, device, *, lora_step
             if existing.suffix != ".tar" or not existing.is_file():
                 continue
             try:
-                with tarfile.open(existing, mode="r:"):
-                    pass
-            except tarfile.ReadError:
+                if not is_text_tar(existing):
+                    display.log(f"Existing tar {str(existing)!r} contains non-text files; building a filtered tar")
+                    continue
+            except (tarfile.ReadError, EOFError):
                 continue
             display.start(f"Reusing existing tar {str(existing)!r} with zstd")
             return compress_zstd_file(existing, destination)
@@ -1830,12 +1873,27 @@ def compress_directory(source, destination, level, display, device, *, lora_step
     if target.is_relative_to(root):
         excluded = (Path(name) / target.relative_to(root)).as_posix()
 
-    def exclude_output(member):
-        return None if member.name == excluded else member
+    included = set()
+
+    def text_filter(member):
+        if member.name == excluded:
+            return None
+        if member.isdir() or member.issym():
+            return member
+        if member.islnk() and member.linkname in included:
+            included.add(member.name)
+            return member
+        if member.isfile() and member.sparse is None:
+            with root.joinpath(*PurePosixPath(member.name).parts[1:]).open("rb") as source:
+                if is_text_stream(source):
+                    included.add(member.name)
+                    return member
+        display.log(f"Skipping non-text file {member.name!r}")
+        return None
 
     def write_archive(stream):
         with tarfile.open(fileobj=stream, mode="w|") as archive:
-            archive.add(root, arcname=name, filter=exclude_output)
+            archive.add(root, arcname=name, filter=text_filter)
 
     display.start(f"Archiving {str(source)!r} as tar")
     if destination.suffix == ".tar":
@@ -2060,7 +2118,10 @@ def main():
         if display.rank_count:
             print(display.encoding_summary(), file=sys.stderr)
         if display.ratio_points:
-            print(display.ratio_summary(), file=sys.stderr)
+            prefix = "Last text member: " if display.archive_summary else ""
+            print(prefix + display.ratio_summary(), file=sys.stderr)
+        if display.archive_summary:
+            print(display.archive_summary, file=sys.stderr)
         print(result)
     except KeyboardInterrupt:
         parser.exit(130, "ztok: interrupted\n")
