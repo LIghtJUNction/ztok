@@ -1042,7 +1042,7 @@ def directory_output_error(args):
         name = args.output.name + (".tar.zst" if args.level == 0 else ".tar.ztok")
     corrected = args.output.with_name(name)
     command = ["ztok", "compress"]
-    if args.level == 0:
+    if args.level == 0 and corrected.suffix not in ZSTD_SUFFIXES:
         command.extend(("-l", "0"))
     if args.device != "auto":
         command.extend(("--device", args.device))
@@ -1131,6 +1131,19 @@ def compress_tar_file(raw, destination, header, display, device, *, lora_steps=D
 def compress_directory(source, destination, level, display, device, *, lora_steps=DEFAULT_LORA_STEPS):
     root = source.resolve()
     name = source.name or root.name or "root"
+    if level == 0 and destination.suffix in ZSTD_SUFFIXES:
+        output_tar = destination.with_suffix("")
+        source_tar = source.parent / f"{name}.tar"
+        for existing in dict.fromkeys((output_tar, source_tar)):
+            if existing.suffix != ".tar" or not existing.is_file():
+                continue
+            try:
+                with tarfile.open(existing, mode="r:"):
+                    pass
+            except tarfile.ReadError:
+                continue
+            display.start(f"Reusing existing tar {str(existing)!r} with zstd")
+            return compress_zstd_file(existing, destination)
     target = destination.resolve()
     excluded = None
     if target.is_relative_to(root):
@@ -1321,11 +1334,14 @@ def main():
                                  help="inference device (default: CUDA when available)")
             if mode == "compress":
                 command.add_argument("--level", "-l", type=int, choices=(0, 3), default=3,
-                                     help="0: native zstd; 3: Qwen3.5 + automatic LoRA (default)")
+                                     help="0: native zstd; 3: Qwen + LoRA; .zst/.zstd outputs use zstd")
 
     args = parser.parse_args()
-    if args.mode == "compress" and args.level == 0 and args.prefix:
-        parser.error("--prefix requires the Qwen inner encoder")
+    if args.mode == "compress":
+        if args.output.suffix in ZSTD_SUFFIXES:
+            args.level = 0
+        if args.level == 0 and args.prefix:
+            parser.error("--prefix requires the Qwen inner encoder")
     try:
         with Display(terminal=True) as display:
             result = run(args, display)

@@ -20,7 +20,9 @@ uv run ztok d folder.tar.ztok
 tar -xf folder.tar
 ```
 
-压缩目录时，输出后缀必须包含 `.tar`。例如 `folder.tar.ztok`，或第 0 档的 `folder.tar.zst`。写漏时，ztok 会报错并给出可复制的修正命令。默认档逐个检查 tar 成员，适合的文本文件分别用 Qwen 和即时 LoRA 编码，再用 zstd 压缩；第 0 档把 tar 直接交给 zstd。解压后得到完整的 tar 文件。已有的未压缩 tar 也支持按成员编码。
+压缩目录时，输出后缀必须包含 `.tar`，例如 `folder.tar.ztok` 或 `folder.tar.zst`。写漏时，ztok 会报错并给出可复制的修正命令。`.tar.ztok` 默认逐个检查 tar 成员，适合的文本文件分别用 Qwen 和即时 LoRA 编码，再用 zstd 压缩。
+
+`ztok c folder/ folder.tar.zst` 自动走 zstd。它优先复用输出旁已有的 `folder.tar`，其次检查源目录旁的同名 tar；找不到时直接把新生成的 tar 数据流交给 zstd。复用时压缩的是已有 tar 的内容。
 
 如果输出名以 `.tar` 结尾，`ztok c folder/ folder.tar` 直接生成标准 tar 并退出，跳过 Qwen 和 zstd。可以直接用 `tar -xf folder.tar` 解包。
 
@@ -34,14 +36,14 @@ tar -xf folder.tar
 
 | 模式 | 内层 | 外层 |
 |---|---|---|
-| `-l 0` | 原始字节 | 标准 zstd |
+| 输出 `.zst` / `.zstd` 或指定 `-l 0` | 原始字节 | 标准 zstd |
 | 默认（`-l 3`） | Qwen3.5-0.8B + 即时 rank-2 LoRA + rANS 排名 | zstd |
 
 第 0 档跳过格式检测、分词、模型下载和推理。建议输出为 `.zst`，可直接交给 `zstd -d`，或用 ztok 解压。原生 zstd 帧只保存文件内容。用其他后缀保存时，解压请指定 `-l 0`。显式指定也是流式解压方式，原始内容即使以 ztok 文件头开头也能按原样恢复。
 
 ```sh
-uv run ztok compress input.txt input.txt.zst -l 0
-uv run ztok decompress input.txt.zst restored.txt -l 0
+uv run ztok c input.txt input.txt.zst
+uv run ztok d input.txt.zst restored.txt
 ```
 
 LoRA 冻结基础模型，先扫描全文件的 token 排名，优先训练排名靠后、编码开销高的 token，并抽样保留部分已排第 0 的样本。损失同时关注真实 token 与第 1 个对手、前 32 个对手及 ESC 边界的分差。训练默认最多 128 步，每 8 步和达到上限时用抽样 token 检查量化后的排名，优先选择第 0 名最多、且 ESC 不高于基础模型的检查点。连续多次检查都没有改善时会提前停止。
