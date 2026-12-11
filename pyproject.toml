@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "ztok"
-version = "0.1.0"
+version = "0.3.0"
 description = "Lossless file compression with language model token ranks and zstd"
 readme = "README.md"
 requires-python = ">=3.12"
