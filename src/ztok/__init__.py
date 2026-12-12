@@ -918,6 +918,14 @@ def vocab_streams(ranks, block_size, lanes, layouts, prefix, digest, profile, fr
             yield magic + body + payload, len(payload), len(dictionary), name
 
 
+def _target_summary(size, original_size, target_ratio):
+    target = f"target {float(target_ratio):.2%}"
+    if not original_size:
+        return f"N/A (empty input) · {target}"
+    status = "reached" if size <= target_ratio * original_size else "above target"
+    return f"{size / original_size:.2%} · {target} ({status})"
+
+
 def encode_text(source, prefix, display, label, device, batch_size, measure, target_ratio, original_size):
     text = source.decode("utf-8")
     if not text.startswith(prefix):
@@ -969,9 +977,7 @@ def encode_text(source, prefix, display, label, device, batch_size, measure, tar
     display.log(f"Encoded ranks ({rank_codec}{prior_name}): {hits:,}/{len(ranks):,} rank #0, {escapes:,} ESC")
     display.record_encoding(len(ranks), rank_bytes, dict_bytes, hits, escapes)
     if target_ratio is not None:
-        ratio = measure(inner) / original_size
-        status = "reached" if ratio <= target_ratio else "above target"
-        display.target_summary = f"{ratio:.2%} · target {float(target_ratio):.2%} ({status})"
+        display.target_summary = _target_summary(measure(inner), original_size, target_ratio)
         display.log(display.target_summary)
     return inner, len(tokens), rank_bytes + dict_bytes
 
@@ -1141,7 +1147,10 @@ def pack_file(source, prefix, display, device, *, batch_size=None, target_ratio=
     compressor = zstd_compressor()
 
     def compress(data, ranked):
-        return compressor.compress(file_header(name, info.st_mode, info.st_mtime_ns, ranked) + data)
+        result = compressor.compress(file_header(name, info.st_mode, info.st_mtime_ns, ranked) + data)
+        if not ranked and target_ratio is not None:
+            display.target_summary = _target_summary(len(result), len(data), target_ratio)
+        return result
 
     archived = data.startswith(COMPRESSED_SIGNATURES) or data[257:262] == b"ustar"
     if not prefix and (not data or archived):
@@ -1524,6 +1533,8 @@ def run(args, display):
     if args.mode == "encode":
         result, count, payload_bytes = encode(data, args.prefix, display, device=args.device,
                                               batch_size=args.batch_size, target_ratio=args.target_ratio)
+        if not count and args.target_ratio is not None:
+            display.target_summary = _target_summary(len(result), len(data), args.target_ratio)
         display.log(f"input={len(data)} B, tokens={count}, payload={payload_bytes} B")
     else:
         result = decode(data, display)
