@@ -441,29 +441,37 @@ def rank_symbol(rank):
 
 
 def entropy_ranks(ranks):
-    counts = Counter(map(rank_symbol, ranks)) or Counter({0: 1})
+    # Fold distinct ranks in first-seen order to preserve most_common() ties.
+    rank_counts = Counter(ranks) or Counter({0: 1})
+    counts = Counter()
+    for rank, count in rank_counts.items():
+        counts[rank_symbol(rank)] += count
     total = sum(counts.values())
     frequencies = [counts[symbol] * (RANS_TOTAL - len(counts)) // total + 1
                    if symbol in counts else 0 for symbol in range(RANK_TAIL + 1)]
     frequencies[counts.most_common(1)[0][0]] += RANS_TOTAL - sum(frequencies)
-    cdf = [0]
+    ranges = []
+    start = 0
     header = bytearray()
     for frequency in frequencies:
-        cdf.append(cdf[-1] + frequency)
+        cutoff = ((RANS_BASE >> RANS_SCALE) << 8) * frequency
+        ranges.append((frequency, cutoff, start))
+        start += frequency
         append_rank(header, frequency)
+    by_rank = {rank: ranges[rank_symbol(rank)] for rank in rank_counts}
     state = RANS_BASE
     emitted = bytearray()
     for rank in reversed(ranks):
-        symbol = rank_symbol(rank)
-        frequency = frequencies[symbol]
-        cutoff = ((RANS_BASE >> RANS_SCALE) << 8) * frequency
+        frequency, cutoff, start = by_rank[rank]
         while state >= cutoff:
             emitted.append(state & 255)
             state >>= 8
-        state = (state // frequency << RANS_SCALE) + state % frequency + cdf[symbol]
+        state = (state // frequency << RANS_SCALE) + state % frequency + start
     emitted.reverse()
     coded = state.to_bytes(4, "little") + bytes(emitted)
     append_rank(header, len(coded))
+    if RANK_TAIL not in counts:
+        return bytes(header) + coded
     tail = bytearray()
     for rank in ranks:
         if rank >= RANK_TAIL:
